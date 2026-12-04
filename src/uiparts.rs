@@ -36,15 +36,25 @@ const OFF_CANVAS_PLANE: u64 = 0x1E8; // planeDistance
 const NUDGE: f32 = 0.05;
 const UI_LAYER: i32 = 5;
 
-/// (名称, 界面路径后缀)
-pub const PARTS: [(&str, &str); 5] = [
-    ("UID", "TopLayer/UIDpage(Clone)"),
-    ("延迟", "EntrancePanel(Clone)/Top/TopLine1LeftBtn/MobileBtn/ping"),
-    ("导航栏", "EntrancePanel(Clone)/Top/TopLine1Btn"),
-    ("任务导览", "TrackingMainPanel(Clone)/Content/trans_content/TrackingPermanentPanel"),
-    ("左下按钮", "EntrancePanel(Clone)/bottom_ui/Left"),
+/// (名称, 界面路径后缀)，一项可对应多个对象
+pub const PARTS: [(&str, &[&str]); 5] = [
+    ("UID", &["TopLayer/UIDpage(Clone)"]),
+    ("延迟", &["EntrancePanel(Clone)/Top/TopLine1LeftBtn/MobileBtn/ping"]),
+    ("导航栏", &["EntrancePanel(Clone)/Top/TopLine1Btn"]),
+    ("任务导览", &["TrackingMainPanel(Clone)/Content/trans_content/TrackingPermanentPanel"]),
+    ("左下按钮", &["EntrancePanel(Clone)/bottom_ui/Left", "KeyMouseInput(Clone)/ShowMouse"]),
 ];
 
+/// 展开为 (所属项, 路径)
+pub fn slots() -> Vec<(usize, &'static str)> {
+    let mut v = Vec::new();
+    for (i, (_, paths)) in PARTS.iter().enumerate() {
+        for p in paths.iter() {
+            v.push((i, *p));
+        }
+    }
+    v
+}
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PSt {
     NoGame,
@@ -216,7 +226,7 @@ fn scan(pid: u32, go_vt: u64) -> Option<Scan> {
         };
 
         let mut out = Vec::new();
-        for (_, suffix) in PARTS.iter() {
+        for (_, suffix) in slots() {
             let last = suffix.rsplit('/').next().unwrap();
             let mut best: Option<u64> = None;
             for (&g, n) in &nodes {
@@ -267,35 +277,42 @@ pub struct UiParts {
     go_vt: u64,
     /// 位掩码，顺序同 PARTS
     pub want: u32,
-    /// 当前已隐藏的项
+    /// 已隐藏的项，由 slot_applied 计算
     pub applied: u32,
+    /// 已找到的项
+    pub found: u32,
+    slot_part: Vec<usize>,
     targets: Vec<Option<Target>>,
+    slot_applied: u32,
     rx: Option<Receiver<Option<Scan>>>,
     canvas: u64,
     canvas_vt: u64,
     /// 待还原的 planeDistance
     nudged: Option<f32>,
-    reshown: [u32; 5],
+    reshown: Vec<u32>,
     retry_at: Option<Instant>,
-    pub found: u32,
 }
 
 impl UiParts {
     pub fn new(want: u32) -> UiParts {
+        let slot_part: Vec<usize> = slots().into_iter().map(|(i, _)| i).collect();
+        let n = slot_part.len();
         UiParts {
             st: PSt::NoGame,
             pid: 0,
             go_vt: 0,
             want,
             applied: 0,
-            targets: (0..PARTS.len()).map(|_| None).collect(),
+            found: 0,
+            slot_part,
+            targets: (0..n).map(|_| None).collect(),
+            slot_applied: 0,
             rx: None,
             canvas: 0,
             canvas_vt: 0,
             nudged: None,
-            reshown: [0; 5],
+            reshown: vec![0; n],
             retry_at: None,
-            found: 0,
         }
     }
 
@@ -312,6 +329,20 @@ impl UiParts {
         *self = UiParts::new(want);
         self.pid = pid;
         self.st = if pid == 0 { PSt::NoGame } else { PSt::Idle };
+    }
+
+    /// 由槽状态更新 found / applied
+    fn sync_bits(&mut self) {
+        self.found = 0;
+        self.applied = 0;
+        for (j, &p) in self.slot_part.iter().enumerate() {
+            if self.targets[j].is_some() {
+                self.found |= 1 << p;
+            }
+            if self.slot_applied & (1 << j) != 0 {
+                self.applied |= 1 << p;
+            }
+        }
     }
 
     fn search(&mut self, g: &GameRef) {
@@ -402,31 +433,32 @@ impl UiParts {
                         None => (Vec::new(), 0, 0, false),
                     };
                     // 同一对象保留之前记录的缩放
-                    for (i, x) in t.iter_mut().enumerate() {
-                        if let (Some(new), Some(Some(old))) = (x.as_mut(), self.targets.get(i)) {
+                    for (j, x) in t.iter_mut().enumerate() {
+                        if let (Some(new), Some(Some(old))) = (x.as_mut(), self.targets.get(j)) {
                             if new.root == old.root {
                                 new.orig = old.orig;
                             }
                         }
                     }
-                    let prev_applied = self.applied;
                     self.canvas = cv;
                     self.canvas_vt = cvt;
                     self.nudged = None;
-                    self.found = 0;
-                    self.targets = (0..PARTS.len()).map(|_| None).collect();
-                    let mut names = Vec::new();
-                    for (i, x) in t.into_iter().enumerate().take(PARTS.len()) {
+                    let n = self.slot_part.len();
+                    self.targets = (0..n).map(|_| None).collect();
+                    let mut found_slots = 0u32;
+                    for (j, x) in t.into_iter().enumerate().take(n) {
                         if x.is_some() {
-                            self.found |= 1 << i;
-                            names.push(PARTS[i].0);
+                            found_slots |= 1 << j;
                         }
-                        self.targets[i] = x;
+                        self.targets[j] = x;
                     }
-                    self.applied = prev_applied & self.found;
+                    self.slot_applied &= found_slots;
+                    self.sync_bits();
+                    let names: Vec<&str> = (0..PARTS.len()).filter(|i| self.found & (1 << i) != 0).map(|i| PARTS[i].0).collect();
                     self.st = if self.found != 0 { PSt::Ready } else { PSt::NotFound };
                     // 未找全时 5 秒后重试
-                    self.retry_at = if fast && (self.want & !self.found) != 0 { Some(Instant::now() + Duration::from_secs(5)) } else { None };
+                    let missing = (0..n).any(|j| self.targets[j].is_none() && self.want & (1 << self.slot_part[j]) != 0);
+                    self.retry_at = if fast && missing { Some(Instant::now() + Duration::from_secs(5)) } else { None };
                     ev.push(Ev::Log(if self.found != 0 {
                         format!(
                             "分开隐藏：找到 {}{}。",
@@ -457,21 +489,22 @@ impl UiParts {
         }
         let mut lost = false;
         let mut changed = false;
-        for i in 0..PARTS.len() {
-            let bit = 1u32 << i;
-            let ok = match &self.targets[i] {
+        let (mut logged_hide, mut logged_show, mut logged_back) = (0u32, 0u32, 0u32);
+        for j in 0..self.slot_part.len() {
+            let part = self.slot_part[j];
+            let (bit, sbit) = (1u32 << part, 1u32 << j);
+            let ok = match &self.targets[j] {
                 Some(t) => self.valid(g.h, t),
                 None => continue,
             };
             if !ok {
                 // 对象已重建，重新查找
-                self.targets[i] = None;
-                self.applied &= !bit;
-                self.found &= !bit;
+                self.targets[j] = None;
+                self.slot_applied &= !sbit;
                 lost = true;
                 continue;
             }
-            let t = self.targets[i].as_mut().unwrap();
+            let t = self.targets[j].as_mut().unwrap();
             let sa = match scale_addr(g.h, t.root) {
                 Some(a) => a,
                 None => continue,
@@ -482,6 +515,7 @@ impl UiParts {
                     continue;
                 }
                 if t.orig.is_none() && f32at(&cur, 0).abs() <= TINY * 10.0 {
+                    // 上次未正常退出，原始缩放按 1 处理
                     let mut one = [0u8; 12];
                     for k in 0..3 {
                         one[k * 4..k * 4 + 4].copy_from_slice(&1.0f32.to_le_bytes());
@@ -490,13 +524,15 @@ impl UiParts {
                 }
                 if f32at(&cur, 0).abs() > TINY * 10.0 {
                     // 记录当前缩放后隐藏
-                    if self.applied & bit != 0 {
-                        self.reshown[i] += 1;
-                        if self.reshown[i] <= 3 {
-                            ev.push(Ev::Log(format!("游戏把「{}」改回来了，已再次隐藏。", PARTS[i].0)));
+                    if self.slot_applied & sbit != 0 {
+                        self.reshown[j] += 1;
+                        if self.reshown[j] <= 3 && logged_back & bit == 0 {
+                            logged_back |= bit;
+                            ev.push(Ev::Log(format!("游戏把「{}」改回来了，已再次隐藏。", PARTS[part].0)));
                         }
-                    } else {
-                        ev.push(Ev::Log(format!("隐藏「{}」。", PARTS[i].0)));
+                    } else if logged_hide & bit == 0 {
+                        logged_hide |= bit;
+                        ev.push(Ev::Log(format!("隐藏「{}」。", PARTS[part].0)));
                     }
                     t.orig = Some(cur);
                     let mut tiny = [0u8; 12];
@@ -506,16 +542,20 @@ impl UiParts {
                     mem::write_bytes(g.h, sa, &tiny);
                     changed = true;
                 }
-                self.applied |= bit;
-            } else if self.applied & bit != 0 {
+                self.slot_applied |= sbit;
+            } else if self.slot_applied & sbit != 0 {
                 if let Some(o) = t.orig {
                     mem::write_bytes(g.h, sa, &o);
                 }
-                self.applied &= !bit;
+                self.slot_applied &= !sbit;
                 changed = true;
-                ev.push(Ev::Log(format!("恢复「{}」。", PARTS[i].0)));
+                if logged_show & bit == 0 {
+                    logged_show |= bit;
+                    ev.push(Ev::Log(format!("恢复「{}」。", PARTS[part].0)));
+                }
             }
         }
+        self.sync_bits();
         if changed {
             self.nudge(g.h);
         }
@@ -539,7 +579,7 @@ impl UiParts {
         if let Some(g) = g {
             if on && matches!(self.st, PSt::Idle | PSt::NotFound) {
                 self.search(&g);
-                ev.push(Ev::Flash("正在查找这几块界面（十几秒），找到后自动隐藏".to_string()));
+                ev.push(Ev::Flash("正在查找这几块界面，找到后自动隐藏".to_string()));
             }
         }
         ev
@@ -559,20 +599,26 @@ impl UiParts {
         let mut ev = Vec::new();
         if let Some(g) = g {
             if g.pid == self.pid {
-                for i in 0..PARTS.len() {
-                    if self.applied & (1 << i) == 0 {
+                let mut logged = 0u32;
+                for j in 0..self.slot_part.len() {
+                    if self.slot_applied & (1 << j) == 0 {
                         continue;
                     }
-                    if let Some(t) = &self.targets[i] {
+                    let part = self.slot_part[j];
+                    if let Some(t) = &self.targets[j] {
                         if self.valid(g.h, t) {
                             if let (Some(sa), Some(o)) = (scale_addr(g.h, t.root), t.orig) {
                                 mem::write_bytes(g.h, sa, &o);
-                                ev.push(Ev::Log(format!("恢复「{}」。", PARTS[i].0)));
+                                if logged & (1 << part) == 0 {
+                                    logged |= 1 << part;
+                                    ev.push(Ev::Log(format!("恢复「{}」。", PARTS[part].0)));
+                                }
                             }
                         }
                     }
                 }
-                self.applied = 0;
+                self.slot_applied = 0;
+                self.sync_bits();
                 // 退出前没有下一次 tick，在这里还原
                 self.unnudge(g.h);
                 if !ev.is_empty() {

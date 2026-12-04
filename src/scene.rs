@@ -4,7 +4,7 @@
 // 运行时创建的对象 ID 为负，只取这些
 use crate::mem;
 use crate::uicam;
-use crate::uiparts::PARTS;
+use crate::uiparts::slots;
 use std::collections::HashMap;
 use std::time::Instant;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -32,7 +32,7 @@ pub struct Snapshot {
     pub go_vt: u64,
     /// (地址, 虚表, 当前图层)
     pub ui_camera: Option<(u64, u64, u32)>,
-    /// 顺序同 uiparts::PARTS
+    /// 顺序同 uiparts::slots()
     pub parts: Vec<Option<(u64, String)>>,
     /// (地址, 虚表)
     pub canvas: Option<(u64, u64)>,
@@ -214,7 +214,8 @@ pub fn snapshot(pid: u32, base: u64, size: u64, known: bool) -> Option<Snapshot>
     }
 }
 
-fn snapshot_inner(h: HANDLE, base: u64, size: u64, known: bool) -> Option<Snapshot> {
+/// 返回 GameObject 虚表、Camera 虚表（仅已知版本）和 UI 图层的 GameObject
+fn ui_nodes(h: HANDLE, base: u64, size: u64, known: bool) -> Option<(u64, Option<u64>, HashMap<u64, Node>)> {
     let (data, rdata) = sections(h, base)?;
     let objs = runtime_objects(h, base, size, rdata, data)?;
 
@@ -243,7 +244,6 @@ fn snapshot_inner(h: HANDLE, base: u64, size: u64, known: bool) -> Option<Snapsh
 
     let mut nodes: HashMap<u64, Node> = HashMap::new();
     let mut tr_go: HashMap<u64, u64> = HashMap::new();
-    let mut ui_camera = None;
     let mut gb = [0u8; 0x58];
     for (k, &o) in objs.iter().enumerate() {
         if vts[k] != go_vt || !mem::read_bytes(h, o, &mut gb) {
@@ -252,7 +252,8 @@ fn snapshot_inner(h: HANDLE, base: u64, size: u64, known: bool) -> Option<Snapsh
         if i32::from_le_bytes(gb[OFF_LAYER..OFF_LAYER + 4].try_into().unwrap()) != UI_LAYER {
             continue;
         }
-        let arr = u64::from_le_bytes(gb[0x30..0x38].try_into().unwrap());
+        let c = OFF_COMPS as usize;
+        let arr = u64::from_le_bytes(gb[c..c + 8].try_into().unwrap());
         let n = u16::from_le_bytes([gb[OFF_NCOMP], gb[OFF_NCOMP + 1]]);
         let tr = match read_u64(h, arr + 8) {
             Some(t) if heap_ptr(t) => t,
@@ -271,6 +272,46 @@ fn snapshot_inner(h: HANDLE, base: u64, size: u64, known: bool) -> Option<Snapsh
             }
         }
     }
+    Some((go_vt, cam_vt, nodes))
+}
+
+/// 从根到该对象的路径
+fn path_of(nodes: &HashMap<u64, Node>, g: u64) -> String {
+    let mut parts = Vec::new();
+    let mut cur = g;
+    for _ in 0..48 {
+        match nodes.get(&cur) {
+            Some(n) => {
+                parts.push(n.name.as_str());
+                cur = n.parent_go;
+            }
+            None => break,
+        }
+    }
+    parts.reverse();
+    parts.join("/")
+}
+
+/// 调试：所有 UI 对象的路径和显示状态
+pub fn ui_paths(pid: u32, base: u64, size: u64, known: bool) -> Option<Vec<String>> {
+    unsafe {
+        let h = OpenProcess(0x0010 | 0x0400, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let r = ui_nodes(h, base, size, known).map(|(_, _, nodes)| {
+            let mut v: Vec<String> = nodes.iter().map(|(&g, n)| format!("{}  [{}]", path_of(&nodes, g), n.cached)).collect();
+            v.sort();
+            v
+        });
+        CloseHandle(h);
+        r
+    }
+}
+
+fn snapshot_inner(h: HANDLE, base: u64, size: u64, known: bool) -> Option<Snapshot> {
+    let (go_vt, cam_vt, nodes) = ui_nodes(h, base, size, known)?;
+    let mut ui_camera = None;
 
     // UICamera
     let mut cbuf = vec![0u8; uicam::SPAN];
@@ -309,7 +350,7 @@ fn snapshot_inner(h: HANDLE, base: u64, size: u64, known: bool) -> Option<Snapsh
         true
     };
     let mut parts = Vec::new();
-    for (_, suffix) in PARTS.iter() {
+    for (_, suffix) in slots() {
         let last = suffix.rsplit('/').next().unwrap();
         let mut best: Option<u64> = None;
         for (&g, n) in &nodes {

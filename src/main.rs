@@ -80,6 +80,22 @@ fn main() {
         let _ = std::fs::write(args.get(1).cloned().unwrap_or_else(|| "scene-test.txt".into()), s);
         return;
     }
+    // 调试：导出 UI 对象路径
+    if args.first().map(|a| a == "--ui-tree").unwrap_or(false) {
+        let mut s = String::new();
+        if let Some(pid) = mem::find_process("PetitPlanet.exe") {
+            let h = mem::open_game(pid);
+            if let Some((base, size, _)) = mem::find_module(h, "UnityPlayer.dll") {
+                match scene::ui_paths(pid, base, size, true) {
+                    Some(v) => s = v.join("\r\n"),
+                    None => s += "object table not readable\r\n",
+                }
+            }
+            mem::close(h);
+        }
+        let _ = std::fs::write(args.get(1).cloned().unwrap_or_else(|| "ui-tree.txt".into()), s);
+        return;
+    }
     let resident = args.iter().any(|a| a.eq_ignore_ascii_case("--resident"));
 
     unsafe {
