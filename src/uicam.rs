@@ -237,6 +237,15 @@ impl UiCam {
         self.st = if pid == 0 { CamSt::NoGame } else { CamSt::Idle };
     }
 
+    /// 由 UICamera 所在对象得到 GameObject 虚表，用于未知版本
+    pub fn go_vtable(&self, h: HANDLE) -> Option<u64> {
+        if self.st != CamSt::Ready || !self.valid(h) {
+            return None;
+        }
+        let go = read_u64(h, self.addr + OFF_GO)?;
+        read_u64(h, go)
+    }
+
     /// 场景切换后对象可能已销毁
     fn valid(&self, h: HANDLE) -> bool {
         self.addr != 0 && read_u64(h, self.addr) == Some(self.vt) && is_ui_camera(h, self.addr)

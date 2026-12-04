@@ -58,6 +58,12 @@ pub fn write_i32(h: HANDLE, addr: u64, v: i32) -> bool {
     ok != 0 && n == 4
 }
 
+pub fn write_bytes(h: HANDLE, addr: u64, v: &[u8]) -> bool {
+    let mut n: usize = 0;
+    let ok = unsafe { WriteProcessMemory(h, addr as *const c_void, v.as_ptr() as *const c_void, v.len(), &mut n) };
+    ok != 0 && n == v.len()
+}
+
 pub fn read_bytes(h: HANDLE, addr: u64, buf: &mut [u8]) -> bool {
     let mut n: usize = 0;
     let ok = unsafe {

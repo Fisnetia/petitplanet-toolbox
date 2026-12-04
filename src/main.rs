@@ -6,6 +6,7 @@ mod gdip;
 mod mem;
 mod ui;
 mod uicam;
+mod uiparts;
 mod util;
 
 use std::ptr::{null, null_mut};

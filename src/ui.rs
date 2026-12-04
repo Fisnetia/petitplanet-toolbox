@@ -2,6 +2,7 @@
 use crate::engine::{fps_text, Engine, Level, St, PRESETS};
 use crate::gdip::{Align, Font, Gfx};
 use crate::uicam::{CamSt, Ev, UiCam};
+use crate::uiparts::{PSt, UiParts, GO_VT_RVA, PARTS};
 use crate::util::{copy_wstr, w};
 use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
@@ -244,6 +245,7 @@ enum Hit {
     Keep,
     Rescan,
     HideUi,
+    Part(usize),
     CamRescan,
     Log,
     Exit,
@@ -273,6 +275,7 @@ pub struct App {
     prof: Prof,
     tab: usize,
     cam: UiCam,
+    parts: UiParts,
     hotkey_on: bool,
     hotkey_warned: bool,
     hook: HWINEVENTHOOK,
@@ -306,6 +309,7 @@ fn xy(lp: LPARAM) -> (f32, f32) {
 
 impl App {
     fn make(hwnd: HWND, hinst: HINSTANCE, eng: Engine, theme: Theme, dpi: u32) -> App {
+        let want = eng.cfg.hide_parts;
         App {
             hwnd,
             hinst,
@@ -330,6 +334,7 @@ impl App {
             prof: Prof::default(),
             tab: 0,
             cam: UiCam::new(),
+            parts: UiParts::new(want),
             hotkey_on: false,
             hotkey_warned: false,
             hook: null_mut(),
@@ -342,10 +347,10 @@ impl App {
         let flash = matches!(&self.flash, Some((_, at)) if at.elapsed().as_secs() < 5);
         let c = &self.cam;
         format!(
-            "{:?}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}",
+            "{:?}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{:?}|{}|{}|{}",
             e.state, e.status, e.live, e.rewrites, e.hint, e.cfg.fps, e.keep, e.pid, e.adapted, e.trusted,
             e.game_value, e.cfg.offset, flash, self.game_icon.is_null(), self.tab, c.st, c.hidden, c.want_hidden,
-            c.resets
+            c.resets, self.parts.st, self.parts.want, self.parts.applied, self.parts.found
         )
     }
 
@@ -534,6 +539,8 @@ impl App {
         self.exiting = true;
         KillTimer(self.hwnd, TIMER_ID);
         // 需在 engine 关闭句柄前恢复
+        let ev = self.parts.restore_all(self.eng.game_ref());
+        self.handle_events(ev, false);
         let ev = self.cam.restore(self.eng.game_ref());
         self.handle_events(ev, false);
         self.set_hotkey(false);
@@ -572,7 +579,12 @@ impl App {
             self.exit();
             return;
         }
-        let ev = self.cam.tick(self.eng.game_ref(), self.eng.game_loaded());
+        let g = self.eng.game_ref();
+        let ev = self.cam.tick(g, self.eng.game_loaded());
+        self.handle_events(ev, false);
+        // 未知版本由 UICamera 推断虚表
+        let go_vt = g.and_then(|g| if g.known_build { Some(g.base + GO_VT_RVA) } else { self.cam.go_vtable(g.h) });
+        let ev = self.parts.tick(g, go_vt, self.eng.game_loaded());
         self.handle_events(ev, false);
         self.update_hotkey();
         self.refresh_game_icon();
@@ -651,9 +663,21 @@ impl App {
             }
             Hit::Rescan => self.eng.rescan_manual(),
             Hit::HideUi => self.toggle_ui(false),
+            Hit::Part(i) => {
+                let on = self.eng.cfg.hide_parts & (1 << i) == 0;
+                if on {
+                    self.eng.cfg.hide_parts |= 1 << i;
+                } else {
+                    self.eng.cfg.hide_parts &= !(1 << i);
+                }
+                self.eng.cfg.save();
+                let ev = self.parts.set(i, on, self.eng.game_ref());
+                self.handle_events(ev, false);
+            }
             Hit::CamRescan => {
                 let ev = self.cam.rescan(self.eng.game_ref());
                 self.handle_events(ev, false);
+                self.parts.rescan(self.eng.game_ref());
             }
             Hit::Log => self.open_log(),
             Hit::Exit => {
@@ -893,7 +917,7 @@ impl App {
 
         // 按钮
         let (yb, hb) = (px(476.0), px(32.0));
-        let ctx = if self.tab == 0 { (Hit::Rescan, "重新查找地址") } else { (Hit::CamRescan, "重新查找摄像机") };
+        let ctx = if self.tab == 0 { (Hit::Rescan, "重新查找地址") } else { (Hit::CamRescan, "重新查找界面") };
         let mut bx = pad;
         for (hit, label) in [ctx, (Hit::Log, "打开日志")] {
             let bw = g.measure(label, &f.btn) + px(22.0);
@@ -1013,13 +1037,14 @@ impl App {
         let t = self.theme;
         let f = &self.fonts;
         let c = &self.cam;
+        let p = &self.parts;
         let hover = self.hover;
 
-        // 隐藏界面
+        // 隐藏全部界面
         let (ay, ah) = (top, px(76.0));
         let hv = hover == Some(Hit::HideUi);
         card(g, &t, pad, ay, cw, ah, if hv { t.card_hover } else { t.card }, px(8.0));
-        g.text("隐藏游戏界面", &f.body, t.text, pad + px(16.0), ay + px(14.0), px(220.0), px(24.0), Align::Near);
+        g.text("隐藏全部界面", &f.body, t.text, pad + px(16.0), ay + px(14.0), px(220.0), px(24.0), Align::Near);
         let (sub, sc) = if c.hidden {
             ("已隐藏 · 再按 F10 恢复", t.green)
         } else {
@@ -1028,7 +1053,7 @@ impl App {
                 CamSt::Searching if c.want_hidden => ("正在查找界面摄像机，找到后自动隐藏", t.blue),
                 CamSt::Searching => ("正在查找界面摄像机…", t.blue),
                 CamSt::NotFound => ("没找到界面摄像机 · 可点下方重新查找", t.amber),
-                _ => ("在游戏里按 F10 切换", t.sub),
+                _ => ("在游戏里按 F10 切换 · 按钮仍能点到", t.sub),
             }
         };
         g.text(sub, &f.small, sc, pad + px(16.0), ay + px(40.0), cw - px(90.0), px(22.0), Align::Near);
@@ -1036,20 +1061,47 @@ impl App {
         toggle_switch(g, &t, pad + cw - px(56.0), ay + (ah - px(20.0)) / 2.0, on, s);
         hits.push((Hit::HideUi, [pad, ay, cw, ah]));
 
-        // 说明
-        let camv = match c.st {
-            CamSt::NoGame => "—",
-            CamSt::Idle => "等游戏加载好后自动查找",
-            CamSt::Searching => "查找中…",
-            CamSt::Ready => "已找到 UICamera",
-            CamSt::NotFound => "没找到",
+        // 单独隐藏
+        let (by, hh, rh) = (ay + ah + px(12.0), px(36.0), px(34.0));
+        let bh = hh + rh * PARTS.len() as f32;
+        card(g, &t, pad, by, cw, bh, t.card, px(8.0));
+        g.text("分开隐藏", &f.body, t.text, pad + px(16.0), by, px(120.0), hh, Align::Near);
+        let n = p.found.count_ones();
+        let found_text = format!("已找到 {}/{}", n, PARTS.len());
+        let (ps, pc) = match p.st {
+            PSt::NoGame => ("游戏开起来后可用", t.sub),
+            PSt::Idle if p.want != 0 => ("等游戏加载好后自动查找", t.sub),
+            PSt::Idle => ("选中后自动查找", t.sub),
+            PSt::Searching => ("查找中…", t.blue),
+            PSt::Ready => (found_text.as_str(), if n as usize == PARTS.len() { t.green } else { t.amber }),
+            PSt::NotFound => ("没找到 · 回主界面后点重新查找", t.amber),
         };
-        let rows: [(&str, String, &Font); 3] = [
-            ("快捷键", "F10 · 游戏在前台时生效".to_string(), &f.val),
-            ("界面摄像机", camv.to_string(), &f.val),
-            ("小提示", "界面隐藏时按钮仍能点到".to_string(), &f.val),
-        ];
-        info_card(g, &t, f, pad, ay + ah + px(12.0), cw, s, &rows);
+        g.text(ps, &f.small, pc, pad, by, cw - px(16.0), hh, Align::Far);
+        for (i, (label, _)) in PARTS.iter().enumerate() {
+            let bit = 1u32 << i;
+            let ry = by + hh + rh * i as f32;
+            if hover == Some(Hit::Part(i)) {
+                g.fill_round(t.card_hover, pad + px(1.0), ry + px(1.0), cw - px(2.0), rh - px(2.0), px(4.0));
+            }
+            g.line(t.border, px(1.0), pad + px(16.0), ry, pad + cw - px(16.0), ry);
+            let on = p.want & bit != 0;
+            g.text(label, &f.val, t.text, pad + px(16.0), ry, px(150.0), rh, Align::Near);
+            if on && p.st == PSt::Ready && p.found & bit == 0 {
+                g.text("没找到", &f.small, t.amber, pad, ry, cw - px(68.0), rh, Align::Far);
+            }
+            toggle_switch(g, &t, pad + cw - px(56.0), ry + (rh - px(20.0)) / 2.0, on, s);
+            hits.push((Hit::Part(i), [pad, ry, cw, rh]));
+        }
+        g.text(
+            "UID 立即生效，其余几块动一下鼠标或角色后生效",
+            &f.small,
+            t.sub,
+            pad + px(4.0),
+            by + bh + px(8.0),
+            cw - px(8.0),
+            px(20.0),
+            Align::Near,
+        );
     }
 }
 
@@ -1208,6 +1260,12 @@ pub fn snapshot(args: &[String]) {
                 }
                 "photo-none" => UiCam::demo(CamSt::NotFound, false),
                 _ => UiCam::demo(CamSt::Ready, false),
+            };
+            a.parts = match kind {
+                "photo-search" => UiParts::demo(PSt::Searching, 0b11111),
+                "photo-hidden" => UiParts::demo(PSt::Ready, 0),
+                "photo-none" => UiParts::demo(PSt::NotFound, 0b00010),
+                _ => UiParts::demo(PSt::Ready, 0b10101),
             };
         }
         if let Some(h) = args.get(4) {
