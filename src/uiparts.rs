@@ -104,8 +104,13 @@ fn read_name(h: HANDLE, go: u64) -> Option<String> {
     String::from_utf8(b[..n].to_vec()).ok()
 }
 
-/// 缩放的地址。序号会变化，每次重新读取并校验
+/// 缩放的地址
 fn scale_addr(h: HANDLE, go: u64) -> Option<u64> {
+    trs_entry(h, go).map(|e| e + TRS_SCALE)
+}
+
+/// TRS 表中的地址。序号会变化，每次重新读取并校验
+pub fn trs_entry(h: HANDLE, go: u64) -> Option<u64> {
     let arr = read_u64(h, go + OFF_COMPS)?;
     let tr = read_u64(h, arr + 8)?;
     let hier = read_u64(h, tr + OFF_TR_HIER)?;
@@ -125,7 +130,7 @@ fn scale_addr(h: HANDLE, go: u64) -> Option<u64> {
     let n: f32 = (0..4).map(|k| f32at(&b, 16 + k * 4)).map(|v| v * v).sum();
     let s = f32at(&b, 32);
     if (n - 1.0).abs() < 0.01 && s.is_finite() && s.abs() < 1000.0 {
-        Some(e + TRS_SCALE)
+        Some(e)
     } else {
         None
     }

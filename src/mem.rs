@@ -58,6 +58,15 @@ pub fn write_i32(h: HANDLE, addr: u64, v: i32) -> bool {
     ok != 0 && n == 4
 }
 
+pub fn read_bytes_u64(h: HANDLE, addr: u64) -> Option<u64> {
+    let mut b = [0u8; 8];
+    if read_bytes(h, addr, &mut b) {
+        Some(u64::from_le_bytes(b))
+    } else {
+        None
+    }
+}
+
 pub fn write_bytes(h: HANDLE, addr: u64, v: &[u8]) -> bool {
     let mut n: usize = 0;
     let ok = unsafe { WriteProcessMemory(h, addr as *const c_void, v.as_ptr() as *const c_void, v.len(), &mut n) };

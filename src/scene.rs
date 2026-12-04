@@ -383,3 +383,241 @@ fn snapshot_inner(h: HANDLE, base: u64, size: u64, known: bool) -> Option<Snapsh
 
     Some(Snapshot { go_vt, ui_camera, parts, canvas, secs: 0.0 })
 }
+
+// 调试：场景快照，用于对比模式切换前后的变化
+
+pub struct GoState {
+    pub path: String,
+    pub layer: i32,
+    pub me: u8,
+    pub cached: u8,
+}
+
+pub struct State {
+    pub cams: Vec<String>,
+    pub gos: HashMap<u64, GoState>,
+}
+
+pub fn state(pid: u32, base: u64, size: u64) -> Option<State> {
+    unsafe {
+        let h = OpenProcess(0x0010 | 0x0400, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let r = state_inner(h, base, size);
+        CloseHandle(h);
+        r
+    }
+}
+
+fn state_inner(h: HANDLE, base: u64, size: u64) -> Option<State> {
+    let (data, rdata) = sections(h, base)?;
+    let objs = runtime_objects(h, base, size, rdata, data)?;
+    let (go_vt, cam_vt) = (base + GO_VT_RVA, base + uicam::CAMERA_VT_RVA);
+    let mut cams_at = Vec::new();
+    let mut raw: HashMap<u64, (u64, i32, u8, u8, String)> = HashMap::new(); // go -> (tr, layer, self, cached, name)
+    let mut tr_go: HashMap<u64, u64> = HashMap::new();
+    let mut gb = [0u8; 0x58];
+    for &o in &objs {
+        let vt = read_u64(h, o).unwrap_or(0);
+        if vt == cam_vt {
+            cams_at.push(o);
+            continue;
+        }
+        if vt != go_vt || !mem::read_bytes(h, o, &mut gb) {
+            continue;
+        }
+        let c = OFF_COMPS as usize;
+        let arr = u64::from_le_bytes(gb[c..c + 8].try_into().unwrap());
+        let tr = read_u64(h, arr + 8).unwrap_or(0);
+        let layer = i32::from_le_bytes(gb[OFF_LAYER..OFF_LAYER + 4].try_into().unwrap());
+        let name = read_str(h, u64::from_le_bytes(gb[OFF_NAME..OFF_NAME + 8].try_into().unwrap())).unwrap_or_default();
+        raw.insert(o, (tr, layer, gb[OFF_CACHED - 1], gb[OFF_CACHED], name));
+        if heap_ptr(tr) {
+            tr_go.insert(tr, o);
+        }
+    }
+    let mut parent: HashMap<u64, u64> = HashMap::new();
+    for (&g, v) in &raw {
+        if let Some(p) = read_u64(h, v.0 + OFF_PARENT) {
+            if let Some(&pg) = tr_go.get(&p) {
+                parent.insert(g, pg);
+            }
+        }
+    }
+    let mut gos = HashMap::new();
+    for (&g, v) in &raw {
+        let mut names = vec![v.4.as_str()];
+        let mut cur = g;
+        for _ in 0..48 {
+            match parent.get(&cur) {
+                Some(&p) => {
+                    names.push(raw[&p].4.as_str());
+                    cur = p;
+                }
+                None => break,
+            }
+        }
+        names.reverse();
+        gos.insert(g, GoState { path: names.join("/"), layer: v.1, me: v.2, cached: v.3 });
+    }
+    let mut cams = Vec::new();
+    for c in cams_at {
+        let mut b = vec![0u8; 0x540];
+        if !mem::read_bytes(h, c, &mut b) {
+            continue;
+        }
+        let f = |o: usize| f32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        let go = u64::from_le_bytes(b[0x28..0x30].try_into().unwrap());
+        let name = raw.get(&go).map(|x| x.4.clone()).unwrap_or_else(|| "?".into());
+        cams.push(format!(
+            "camera '{}' 0x{:X}: enabled {} mask 0x{:08X} depth {} fov {} near {} far {} ortho {} rect {},{},{},{}",
+            name, c, b[0x30], u32::from_le_bytes(b[0x444..0x448].try_into().unwrap()), f(0x44C), f(0x188), f(0x46C), f(0x470), b[0x52B],
+            f(0x434), f(0x438), f(0x43C), f(0x440)
+        ));
+    }
+    cams.sort();
+    Some(State { cams, gos })
+}
+pub fn go_name(h: HANDLE, go: u64) -> Option<String> {
+    read_str(h, read_u64(h, go + OFF_NAME as u64)?)
+}
+
+/// 调试：主摄像机的 (Camera, GameObject)
+pub fn main_camera(pid: u32, base: u64, size: u64) -> Option<(u64, u64)> {
+    unsafe {
+        let h = OpenProcess(0x0010 | 0x0400, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let r = (|| {
+            let (data, rdata) = sections(h, base)?;
+            let objs = runtime_objects(h, base, size, rdata, data)?;
+            let cam_vt = base + uicam::CAMERA_VT_RVA;
+            for o in objs {
+                if read_u64(h, o) != Some(cam_vt) {
+                    continue;
+                }
+                let go = read_u64(h, o + OFF_COMP_GO)?;
+                if go_name(h, go).map(|n| n.starts_with("MainCamera")).unwrap_or(false) {
+                    return Some((o, go));
+                }
+            }
+            None
+        })();
+        CloseHandle(h);
+        r
+    }
+}
+/// 第一个是 Transform
+pub fn go_components(h: HANDLE, go: u64) -> Vec<u64> {
+    let mut v = Vec::new();
+    let mut b = [0u8; 0x40];
+    if !mem::read_bytes(h, go, &mut b) {
+        return v;
+    }
+    let c = OFF_COMPS as usize;
+    let arr = u64::from_le_bytes(b[c..c + 8].try_into().unwrap());
+    let n = u16::from_le_bytes([b[OFF_NCOMP], b[OFF_NCOMP + 1]]) as u64;
+    for k in 0..n.min(32) {
+        if let Some(p) = read_u64(h, arr + k * 16 + 8) {
+            if heap_ptr(p) {
+                v.push(p);
+            }
+        }
+    }
+    v
+}
+
+/// 读取 C 字符串
+pub fn cstr(h: HANDLE, p: u64) -> Option<String> {
+    read_str(h, p)
+}
+
+/// Cinemachine 虚拟摄像机
+pub struct Vcam {
+    pub key: &'static str,
+    pub native: u64,
+    pub managed: u64,
+    pub rigs: Vec<u64>,
+}
+
+pub struct CamRig {
+    pub cam_go: u64,
+    pub vcams: Vec<Vcam>,
+    /// 电视购物镜头的跟随点和注视点（C# Transform）
+    pub follow_m: u64,
+    pub lookat_m: u64,
+}
+
+/// 引擎组件对应的 C# 对象，校验双向引用
+pub fn managed_of(h: HANDLE, native: u64) -> Option<u64> {
+    let m = read_u64(h, native + 0x20)?;
+    if heap_ptr(m) && read_u64(h, m + 0x10) == Some(native) {
+        Some(m)
+    } else {
+        None
+    }
+}
+
+/// C# Transform 所在的 GameObject
+pub fn go_of_managed_transform(h: HANDLE, m: u64) -> Option<u64> {
+    let native = read_u64(h, m + 0x10)?;
+    if read_u64(h, native + 0x20) != Some(m) {
+        return None;
+    }
+    read_u64(h, native + OFF_COMP_GO)
+}
+
+/// 查找主摄像机、三个虚拟摄像机和借用的点
+pub fn camera_rig(pid: u32, base: u64, size: u64) -> Option<CamRig> {
+    let st = state(pid, base, size)?;
+    unsafe {
+        let h = OpenProcess(0x0010 | 0x0400, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let r = (|| {
+            let find = |p: &str| st.gos.iter().find(|(_, g)| g.path == p).map(|(&a, _)| a);
+            let cam_go = find("MainCamera(Clone)")?;
+            let mut vcams = Vec::new();
+            for key in ["FreeLookRoot", "TpsPhotographyRoot", "PhotographyRoot"] {
+                let prefix = format!("CameraRoot/{}/", key);
+                let (go, path) = match st.gos.iter().find(|(_, g)| g.path.starts_with(&prefix) && g.path.matches('/').count() == 2 && g.path.rsplit('/').next().unwrap_or("").starts_with("Cam")) {
+                    Some((&a, g)) => (a, g.path.clone()),
+                    None => continue,
+                };
+                let native = match go_components(h, go).get(1) {
+                    Some(&n) => n,
+                    None => continue,
+                };
+                let managed = match managed_of(h, native) {
+                    Some(m) => m,
+                    None => continue,
+                };
+                let mut rigs = Vec::new();
+                for rig in ["TopRig", "MiddleRig", "BottomRig"] {
+                    if let Some(rg) = find(&format!("{}/{}", path, rig)) {
+                        if let Some(m) = go_components(h, rg).get(1).and_then(|&n| managed_of(h, n)) {
+                            rigs.push(m);
+                        }
+                    }
+                }
+                vcams.push(Vcam { key, native, managed, rigs });
+            }
+            // 电视购物镜头的跟随点和注视点
+            let tv = find("CameraRoot/TVShoppingRoot/CamFixed(Clone)")?;
+            let tvm = managed_of(h, *go_components(h, tv).get(1)?)?;
+            let follow_m = read_u64(h, tvm + 0x70)?;
+            let lookat_m = read_u64(h, tvm + 0x88)?;
+            let fname = go_of_managed_transform(h, follow_m).and_then(|g| go_name(h, g));
+            let lname = go_of_managed_transform(h, lookat_m).and_then(|g| go_name(h, g));
+            if fname.as_deref() != Some("TVShoppingFollow") || lname.as_deref() != Some("TVShoppingLookAt") || vcams.is_empty() {
+                return None;
+            }
+            Some(CamRig { cam_go, vcams, follow_m, lookat_m })
+        })();
+        CloseHandle(h);
+        r
+    }
+}

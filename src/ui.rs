@@ -1,12 +1,16 @@
 // 窗口、托盘和面板绘制
 use crate::engine::{fps_text, Engine, Level, St, PRESETS};
 use crate::gdip::{Align, Font, Gfx};
+use crate::freecam::{FSt, FreeCam, KEYS, K_BACK, K_DOWN, K_FWD, K_LEFT, K_RIGHT, K_UP};
 use crate::uicam::{CamSt, Ev, UiCam};
+use std::sync::atomic::{AtomicBool, Ordering};
 use crate::uiparts::{PSt, UiParts, GO_VT_RVA, PARTS};
 use crate::util::{copy_wstr, w};
 use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT, VK_F10};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT, VK_DOWN, VK_F10, VK_F9, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RIGHT, VK_UP,
+};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
@@ -41,9 +45,11 @@ const WM_DPICHANGED_: u32 = 0x02E0;
 const WM_DWMCOLORCHANGED: u32 = 0x0320;
 const TIMER_ID: usize = 1;
 const HOTKEY_ID: i32 = 1;
+const HOTKEY_FC: i32 = 2;
+const FAST_TIMER: usize = 3;
 const LOGICAL_W: f32 = 380.0;
 const LOGICAL_H: f32 = 548.0;
-const TABS: [&str; 2] = ["帧率", "拍照"];
+const TABS: [&str; 3] = ["帧率", "拍照", "镜头"];
 const STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
 
 #[derive(Clone, Copy)]
@@ -245,6 +251,8 @@ enum Hit {
     Keep,
     Rescan,
     HideUi,
+    FreeCam,
+    FcRescan,
     Part(usize),
     CamRescan,
     Log,
@@ -276,6 +284,9 @@ pub struct App {
     tab: usize,
     cam: UiCam,
     parts: UiParts,
+    fc: FreeCam,
+    kb_hook: HHOOK,
+    fast_on: bool,
     hotkey_on: bool,
     hotkey_warned: bool,
     hook: HWINEVENTHOOK,
@@ -335,6 +346,9 @@ impl App {
             tab: 0,
             cam: UiCam::new(),
             parts: UiParts::new(want),
+            fc: FreeCam::new(),
+            kb_hook: null_mut(),
+            fast_on: false,
             hotkey_on: false,
             hotkey_warned: false,
             hook: null_mut(),
@@ -347,10 +361,10 @@ impl App {
         let flash = matches!(&self.flash, Some((_, at)) if at.elapsed().as_secs() < 5);
         let c = &self.cam;
         format!(
-            "{:?}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{:?}|{}|{}|{}",
+            "{:?}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{:?}|{}|{}|{}|{:?}|{}|{:?}",
             e.state, e.status, e.live, e.rewrites, e.hint, e.cfg.fps, e.keep, e.pid, e.adapted, e.trusted,
             e.game_value, e.cfg.offset, flash, self.game_icon.is_null(), self.tab, c.st, c.hidden, c.want_hidden,
-            c.resets, self.parts.st, self.parts.want, self.parts.applied, self.parts.found
+            c.resets, self.parts.st, self.parts.want, self.parts.applied, self.parts.found, self.fc.st, self.fc.on, self.fc.live
         )
     }
 
@@ -475,6 +489,7 @@ impl App {
         add(MF_STRING | if self.eng.keep { MF_CHECKED } else { MF_UNCHECKED }, 1002, "保持解锁");
         add(MF_STRING, 1003, "重新查找帧率地址");
         add(MF_STRING | if self.cam.hidden { MF_CHECKED } else { MF_UNCHECKED }, 1006, "隐藏游戏界面\tF10");
+        add(MF_STRING | if self.fc.on { MF_CHECKED } else { MF_UNCHECKED }, 1007, "自由视角\tF9");
         add(MF_STRING, 1004, "打开日志");
         add(MF_SEPARATOR, 0, "");
         add(MF_STRING, 1005, "退出");
@@ -539,6 +554,9 @@ impl App {
         self.exiting = true;
         KillTimer(self.hwnd, TIMER_ID);
         // 需在 engine 关闭句柄前恢复
+        let ev = self.fc.restore(self.eng.game_ref());
+        self.handle_events(ev, false);
+        self.sync_fast(false);
         let ev = self.parts.restore_all(self.eng.game_ref());
         self.handle_events(ev, false);
         let ev = self.cam.restore(self.eng.game_ref());
@@ -584,6 +602,10 @@ impl App {
         self.handle_events(ev, false);
         // 未知版本由 UICamera 推断虚表
         let go_vt = g.and_then(|g| if g.known_build { Some(g.base + GO_VT_RVA) } else { self.cam.go_vtable(g.h) });
+        let ev = self.fc.tick(g, self.eng.game_loaded());
+        self.handle_events(ev, false);
+        let want_fast = self.fc.wants_timer();
+        self.sync_fast(want_fast);
         let ev = self.parts.tick(g, go_vt, self.eng.game_loaded());
         self.handle_events(ev, false);
         self.update_hotkey();
@@ -632,14 +654,19 @@ impl App {
             return;
         }
         if on {
-            if RegisterHotKey(self.hwnd, HOTKEY_ID, MOD_NOREPEAT, VK_F10 as u32) != 0 {
-                self.hotkey_on = true;
-            } else if !self.hotkey_warned {
+            let f10 = RegisterHotKey(self.hwnd, HOTKEY_ID, MOD_NOREPEAT, VK_F10 as u32) != 0;
+            let f9 = RegisterHotKey(self.hwnd, HOTKEY_FC, MOD_NOREPEAT, VK_F9 as u32) != 0;
+            self.hotkey_on = true;
+            if (!f10 || !f9) && !self.hotkey_warned {
                 self.hotkey_warned = true;
-                self.eng.log_line("F10 被别的程序占用了，快捷键用不了（面板和托盘菜单里的开关还能用）。");
+                self.eng.log_line(&format!(
+                    "{}被别的程序占用了，这个快捷键用不了（面板和托盘菜单里的开关还能用）。",
+                    if !f10 && !f9 { "F10 和 F9 " } else if !f10 { "F10 " } else { "F9 " }
+                ));
             }
         } else {
             UnregisterHotKey(self.hwnd, HOTKEY_ID);
+            UnregisterHotKey(self.hwnd, HOTKEY_FC);
             self.hotkey_on = false;
         }
     }
@@ -647,7 +674,40 @@ impl App {
     /// 仅在游戏位于前台时注册快捷键
     unsafe fn update_hotkey(&mut self) {
         let on = !self.exiting && self.eng.pid != 0 && crate::mem::is_foreground(self.eng.pid);
+        GAME_FG.store(on, Ordering::Relaxed);
+        if !on {
+            KEYS.store(0, Ordering::Relaxed);
+        }
         self.set_hotkey(on);
+    }
+
+    /// 自由视角开启时启用 60 Hz 定时器和键盘钩子
+    unsafe fn sync_fast(&mut self, on: bool) {
+        if on == self.fast_on {
+            return;
+        }
+        self.fast_on = on;
+        if on {
+            SetTimer(self.hwnd, FAST_TIMER, 16, None);
+            if self.kb_hook.is_null() {
+                self.kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_hook), self.hinst, 0);
+            }
+        } else {
+            KillTimer(self.hwnd, FAST_TIMER);
+            if !self.kb_hook.is_null() {
+                UnhookWindowsHookEx(self.kb_hook);
+                self.kb_hook = null_mut();
+            }
+            KEYS.store(0, Ordering::Relaxed);
+        }
+    }
+
+    unsafe fn toggle_fc(&mut self, from_hotkey: bool) {
+        let ev = self.fc.toggle(self.eng.game_ref());
+        self.handle_events(ev, from_hotkey);
+        let want_fast = self.fc.wants_timer();
+        self.sync_fast(want_fast);
+        self.invalidate();
     }
 
     unsafe fn click(&mut self, h: Hit) {
@@ -663,6 +723,8 @@ impl App {
             }
             Hit::Rescan => self.eng.rescan_manual(),
             Hit::HideUi => self.toggle_ui(false),
+            Hit::FreeCam => self.toggle_fc(false),
+            Hit::FcRescan => self.fc.rescan(self.eng.game_ref()),
             Hit::Part(i) => {
                 let on = self.eng.cfg.hide_parts & (1 << i) == 0;
                 if on {
@@ -698,12 +760,19 @@ impl App {
     unsafe fn handle(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         match msg {
             WM_TIMER => {
-                self.on_timer();
+                if wp == FAST_TIMER {
+                    let in_front = GAME_FG.load(Ordering::Relaxed);
+                    self.fc.move_tick(self.eng.game_ref(), in_front);
+                } else {
+                    self.on_timer();
+                }
                 Some(0)
             }
             WM_HOTKEY => {
                 if wp as i32 == HOTKEY_ID {
                     self.toggle_ui(true);
+                } else if wp as i32 == HOTKEY_FC {
+                    self.toggle_fc(true);
                 }
                 Some(0)
             }
@@ -806,6 +875,7 @@ impl App {
                     1004 => self.open_log(),
                     1005 => self.exit(),
                     1006 => self.toggle_ui(false),
+                    1007 => self.toggle_fc(false),
                     _ => {}
                 }
                 Some(0)
@@ -911,13 +981,20 @@ impl App {
         let top = px(120.0);
         if self.tab == 0 {
             self.draw_fps(g, &mut hits, pad, cw, top);
-        } else {
+        } else if self.tab == 1 {
             self.draw_photo(g, &mut hits, pad, cw, top);
+        }
+        if self.tab == 2 {
+            self.draw_cam(g, &mut hits, pad, cw, top);
         }
 
         // 按钮
         let (yb, hb) = (px(476.0), px(32.0));
-        let ctx = if self.tab == 0 { (Hit::Rescan, "重新查找地址") } else { (Hit::CamRescan, "重新查找界面") };
+        let ctx = match self.tab {
+            0 => (Hit::Rescan, "重新查找地址"),
+            1 => (Hit::CamRescan, "重新查找界面"),
+            _ => (Hit::FcRescan, "重新查找镜头"),
+        };
         let mut bx = pad;
         for (hit, label) in [ctx, (Hit::Log, "打开日志")] {
             let bw = g.measure(label, &f.btn) + px(22.0);
@@ -1105,6 +1182,89 @@ impl App {
     }
 }
 
+impl App {
+    fn draw_cam(&self, g: &Gfx, hits: &mut Vec<(Hit, [f32; 4])>, pad: f32, cw: f32, top: f32) {
+        let s = self.scale();
+        let px = |v: f32| v * s;
+        let t = self.theme;
+        let f = &self.fonts;
+        let c = &self.fc;
+        let hover = self.hover;
+
+        let (ay, ah) = (top, px(76.0));
+        let hv = hover == Some(Hit::FreeCam);
+        card(g, &t, pad, ay, cw, ah, if hv { t.card_hover } else { t.card }, px(8.0));
+        g.text("自由视角", &f.body, t.text, pad + px(16.0), ay + px(14.0), px(220.0), px(24.0), Align::Near);
+        let (sub, sc) = if c.on {
+            ("已开启 · 方向键移动，再按 F9 回到角色", t.green)
+        } else {
+            match c.st {
+                FSt::NoGame => ("游戏开起来后可用", t.sub),
+                FSt::Searching => ("正在查找镜头结构…", t.blue),
+                FSt::NotFound => ("没找到镜头结构（游戏可能更新了）", t.amber),
+                _ => ("在游戏里按 F9 开关", t.sub),
+            }
+        };
+        g.text(sub, &f.small, sc, pad + px(16.0), ay + px(40.0), cw - px(90.0), px(22.0), Align::Near);
+        toggle_switch(g, &t, pad + cw - px(56.0), ay + (ah - px(20.0)) / 2.0, c.on, s);
+        hits.push((Hit::FreeCam, [pad, ay, cw, ah]));
+
+        let rows: [(&str, String, &Font); 4] = [
+            ("开关", "F9 · 游戏在前台时生效".to_string(), &f.val),
+            ("移动", "方向键（按镜头朝向）".to_string(), &f.val),
+            ("上下", "PageUp / PageDown".to_string(), &f.val),
+            ("加速", "按住 Shift".to_string(), &f.val),
+        ];
+        let iy = ay + ah + px(12.0);
+        info_card(g, &t, f, pad, iy, cw, s, &rows);
+        g.text(
+            "鼠标照常转视角、滚轮照常缩放；拍照模式里也能用",
+            &f.small,
+            t.sub,
+            pad + px(4.0),
+            iy + px(36.0) * 4.0 + px(8.0),
+            cw - px(8.0),
+            px(20.0),
+            Align::Near,
+        );
+    }
+}
+
+// 记录并拦截自由视角的按键
+static GAME_FG: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "system" fn kb_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && GAME_FG.load(Ordering::Relaxed) {
+        let kb = &*(lp as *const KBDLLHOOKSTRUCT);
+        let vk = kb.vkCode;
+        let bit = if vk == VK_UP as u32 {
+            K_FWD
+        } else if vk == VK_DOWN as u32 {
+            K_BACK
+        } else if vk == VK_LEFT as u32 {
+            K_LEFT
+        } else if vk == VK_RIGHT as u32 {
+            K_RIGHT
+        } else if vk == VK_PRIOR as u32 {
+            K_UP
+        } else if vk == VK_NEXT as u32 {
+            K_DOWN
+        } else {
+            0
+        };
+        if bit != 0 {
+            let msg = wp as u32;
+            if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+                KEYS.fetch_or(bit, Ordering::Relaxed);
+            } else {
+                KEYS.fetch_and(!bit, Ordering::Relaxed);
+            }
+            return 1;
+        }
+    }
+    CallNextHookEx(null_mut(), code, wp, lp)
+}
+
 /// Windows 11 风格的开关，x, y 为左上角
 fn toggle_switch(g: &Gfx, t: &Theme, x: f32, y: f32, on: bool, s: f32) {
     let (kw, kh) = (40.0 * s, 20.0 * s);
@@ -1249,6 +1409,10 @@ pub fn snapshot(args: &[String]) {
         let dpi = (96.0 * scale).round() as u32;
         let mut a = App::make(null_mut(), hinst, Engine::demo(kind), make_theme(mode == "dark"), dpi);
         a.load_icons();
+        if kind.starts_with("cam") {
+            a.tab = 2;
+            a.fc = FreeCam::demo(FSt::Ready, kind == "cam-on");
+        }
         if kind.starts_with("photo") {
             a.tab = 1;
             a.cam = match kind {
