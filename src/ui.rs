@@ -1,7 +1,11 @@
 // 窗口、托盘和面板绘制
 use crate::engine::{fps_text, Engine, Level, St, PRESETS};
 use crate::gdip::{Align, Font, Gfx};
+use crate::uicam::{CamSt, Ev, UiCam};
 use crate::util::{copy_wstr, w};
+use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
+use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT, VK_F10};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
@@ -35,8 +39,10 @@ const WM_MOUSELEAVE_: u32 = 0x02A3;
 const WM_DPICHANGED_: u32 = 0x02E0;
 const WM_DWMCOLORCHANGED: u32 = 0x0320;
 const TIMER_ID: usize = 1;
+const HOTKEY_ID: i32 = 1;
 const LOGICAL_W: f32 = 380.0;
-const LOGICAL_H: f32 = 512.0;
+const LOGICAL_H: f32 = 548.0;
+const TABS: [&str; 2] = ["帧率", "拍照"];
 const STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
 
 #[derive(Clone, Copy)]
@@ -207,6 +213,7 @@ struct Fonts {
     mono: Font,
     val: Font,
     btn: Font,
+    tab: Font,
 }
 
 impl Fonts {
@@ -225,15 +232,19 @@ impl Fonts {
             mono: Font::new(&["Cascadia Mono", "Consolas"], 11.0 * s, false),
             val: Font::new(&ui, 12.0 * s, false),
             btn: Font::new(&ui, 12.0 * s, false),
+            tab: Font::new(&ui, 13.0 * s, false),
         }
     }
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Hit {
+    Tab(usize),
     Seg(usize),
     Keep,
     Rescan,
+    HideUi,
+    CamRescan,
     Log,
     Exit,
 }
@@ -260,6 +271,11 @@ pub struct App {
     flash: Option<(String, Instant)>,
     last_view: String,
     prof: Prof,
+    tab: usize,
+    cam: UiCam,
+    hotkey_on: bool,
+    hotkey_warned: bool,
+    hook: HWINEVENTHOOK,
 }
 
 /// 调试：重绘统计
@@ -312,6 +328,11 @@ impl App {
             flash: None,
             last_view: String::new(),
             prof: Prof::default(),
+            tab: 0,
+            cam: UiCam::new(),
+            hotkey_on: false,
+            hotkey_warned: false,
+            hook: null_mut(),
         }
     }
 
@@ -319,10 +340,12 @@ impl App {
     fn view_key(&self) -> String {
         let e = &self.eng;
         let flash = matches!(&self.flash, Some((_, at)) if at.elapsed().as_secs() < 5);
+        let c = &self.cam;
         format!(
-            "{:?}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            "{:?}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}",
             e.state, e.status, e.live, e.rewrites, e.hint, e.cfg.fps, e.keep, e.pid, e.adapted, e.trusted,
-            e.game_value, e.cfg.offset, flash, self.game_icon.is_null()
+            e.game_value, e.cfg.offset, flash, self.game_icon.is_null(), self.tab, c.st, c.hidden, c.want_hidden,
+            c.resets
         )
     }
 
@@ -404,7 +427,8 @@ impl App {
     }
 
     fn tip_text(&self) -> String {
-        format!("星布谷地帧率解锁 · {}", self.eng.status)
+        let hidden = if self.cam.hidden { " · 界面已隐藏" } else { "" };
+        format!("星布谷地工具箱 · {}{}", self.eng.status, hidden)
     }
 
     unsafe fn add_tray(&mut self) {
@@ -445,6 +469,7 @@ impl App {
         add(MF_STRING, 1001, "打开面板");
         add(MF_STRING | if self.eng.keep { MF_CHECKED } else { MF_UNCHECKED }, 1002, "保持解锁");
         add(MF_STRING, 1003, "重新查找帧率地址");
+        add(MF_STRING | if self.cam.hidden { MF_CHECKED } else { MF_UNCHECKED }, 1006, "隐藏游戏界面\tF10");
         add(MF_STRING, 1004, "打开日志");
         add(MF_SEPARATOR, 0, "");
         add(MF_STRING, 1005, "退出");
@@ -508,6 +533,14 @@ impl App {
         }
         self.exiting = true;
         KillTimer(self.hwnd, TIMER_ID);
+        // 需在 engine 关闭句柄前恢复
+        let ev = self.cam.restore(self.eng.game_ref());
+        self.handle_events(ev, false);
+        self.set_hotkey(false);
+        if !self.hook.is_null() {
+            UnhookWinEvent(self.hook);
+            self.hook = null_mut();
+        }
         self.eng.shutdown();
         Shell_NotifyIconW(NIM_DELETE, &self.nid());
         DestroyWindow(self.hwnd);
@@ -539,6 +572,9 @@ impl App {
             self.exit();
             return;
         }
+        let ev = self.cam.tick(self.eng.game_ref(), self.eng.game_loaded());
+        self.handle_events(ev, false);
+        self.update_hotkey();
         self.refresh_game_icon();
         let tip = self.tip_text();
         if tip != self.tip {
@@ -554,14 +590,71 @@ impl App {
         }
     }
 
+    /// from_hotkey 时面板不可见，用提示音代替
+    unsafe fn handle_events(&mut self, ev: Vec<Ev>, from_hotkey: bool) {
+        for e in ev {
+            match e {
+                Ev::Log(m) => self.eng.log_line(&m),
+                Ev::Flash(m) => {
+                    if from_hotkey {
+                        MessageBeep(MB_ICONWARNING);
+                    }
+                    if self.visible {
+                        self.flash = Some((m, Instant::now()));
+                    } else if !from_hotkey {
+                        self.balloon("隐藏游戏界面", &m);
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe fn toggle_ui(&mut self, from_hotkey: bool) {
+        let ev = self.cam.toggle(self.eng.game_ref());
+        self.handle_events(ev, from_hotkey);
+        self.invalidate();
+    }
+
+    unsafe fn set_hotkey(&mut self, on: bool) {
+        if on == self.hotkey_on {
+            return;
+        }
+        if on {
+            if RegisterHotKey(self.hwnd, HOTKEY_ID, MOD_NOREPEAT, VK_F10 as u32) != 0 {
+                self.hotkey_on = true;
+            } else if !self.hotkey_warned {
+                self.hotkey_warned = true;
+                self.eng.log_line("F10 被别的程序占用了，快捷键用不了（面板和托盘菜单里的开关还能用）。");
+            }
+        } else {
+            UnregisterHotKey(self.hwnd, HOTKEY_ID);
+            self.hotkey_on = false;
+        }
+    }
+
+    /// 仅在游戏位于前台时注册快捷键
+    unsafe fn update_hotkey(&mut self) {
+        let on = !self.exiting && self.eng.pid != 0 && crate::mem::is_foreground(self.eng.pid);
+        self.set_hotkey(on);
+    }
+
     unsafe fn click(&mut self, h: Hit) {
         match h {
+            Hit::Tab(i) => {
+                self.tab = i;
+                self.invalidate();
+            }
             Hit::Seg(i) => self.eng.set_fps(PRESETS[i]),
             Hit::Keep => {
                 let k = !self.eng.keep;
                 self.eng.set_keep(k);
             }
             Hit::Rescan => self.eng.rescan_manual(),
+            Hit::HideUi => self.toggle_ui(false),
+            Hit::CamRescan => {
+                let ev = self.cam.rescan(self.eng.game_ref());
+                self.handle_events(ev, false);
+            }
             Hit::Log => self.open_log(),
             Hit::Exit => {
                 self.exit();
@@ -582,6 +675,12 @@ impl App {
         match msg {
             WM_TIMER => {
                 self.on_timer();
+                Some(0)
+            }
+            WM_HOTKEY => {
+                if wp as i32 == HOTKEY_ID {
+                    self.toggle_ui(true);
+                }
                 Some(0)
             }
             WM_PAINT => {
@@ -682,6 +781,7 @@ impl App {
                     1003 => self.click(Hit::Rescan),
                     1004 => self.open_log(),
                     1005 => self.exit(),
+                    1006 => self.toggle_ui(false),
                     _ => {}
                 }
                 Some(0)
@@ -751,7 +851,7 @@ impl App {
         let cw = wpx - 2.0 * pad;
 
         // 标题和状态
-        g.text("星布谷地 帧率解锁", &f.title, t.text, px(72.0), px(15.0), wpx - px(72.0) - pad, px(26.0), Align::Near);
+        g.text("星布谷地工具箱", &f.title, t.text, px(72.0), px(15.0), wpx - px(72.0) - pad, px(26.0), Align::Near);
         let lc = match e.level {
             Level::Ok => t.green,
             Level::Busy => t.blue,
@@ -766,8 +866,72 @@ impl App {
         g.fill_ellipse(lc, qx + px(9.0), qy + qh / 2.0 - px(3.5), px(7.0), px(7.0));
         g.text(&e.status, &f.small, lc, qx + px(19.0), qy, tw + px(4.0), qh, Align::Near);
 
+        // 标签页
+        let (ty, th) = (px(78.0), px(32.0));
+        let mut tx = pad;
+        for (i, name) in TABS.iter().enumerate() {
+            let tbw = g.measure(name, &f.tab) + px(28.0);
+            let sel = self.tab == i;
+            if !sel && hover == Some(Hit::Tab(i)) {
+                g.fill_round(t.hover, tx, ty, tbw, th - px(4.0), px(5.0));
+            }
+            g.text(name, &f.tab, if sel { t.text } else { t.sub }, tx, ty, tbw, th - px(4.0), Align::Center);
+            if sel {
+                let uw = px(16.0);
+                g.fill_round(t.accent, tx + (tbw - uw) / 2.0, ty + th - px(4.0), uw, px(3.0), px(1.5));
+            }
+            hits.push((Hit::Tab(i), [tx, ty, tbw, th]));
+            tx += tbw + px(4.0);
+        }
+
+        let top = px(120.0);
+        if self.tab == 0 {
+            self.draw_fps(g, &mut hits, pad, cw, top);
+        } else {
+            self.draw_photo(g, &mut hits, pad, cw, top);
+        }
+
+        // 按钮
+        let (yb, hb) = (px(476.0), px(32.0));
+        let ctx = if self.tab == 0 { (Hit::Rescan, "重新查找地址") } else { (Hit::CamRescan, "重新查找摄像机") };
+        let mut bx = pad;
+        for (hit, label) in [ctx, (Hit::Log, "打开日志")] {
+            let bw = g.measure(label, &f.btn) + px(22.0);
+            button(g, &t, &f.btn, label, bx, yb, bw, hb, hover == Some(hit), px(5.0));
+            hits.push((hit, [bx, yb, bw, hb]));
+            bx += bw + px(8.0);
+        }
+        let ew = g.measure("退出", &f.btn) + px(28.0);
+        let ex = pad + cw - ew;
+        button(g, &t, &f.btn, "退出", ex, yb, ew, hb, hover == Some(Hit::Exit), px(5.0));
+        hits.push((Hit::Exit, [ex, yb, ew, hb]));
+
+        // 底部提示，临时消息显示 5 秒
+        let foot = match &self.flash {
+            Some((m, at)) if at.elapsed().as_secs() < 5 => m.clone(),
+            _ => {
+                if e.resident {
+                    "常驻模式 · 关闭窗口后在托盘继续运行".to_string()
+                } else {
+                    "关闭窗口后在托盘继续运行 · 关游戏后自动退出".to_string()
+                }
+            }
+        };
+        g.text(&foot, &f.foot, t.sub, pad, px(518.0), cw, px(20.0), Align::Center);
+
+        self.hits = hits;
+    }
+
+    fn draw_fps(&self, g: &Gfx, hits: &mut Vec<(Hit, [f32; 4])>, pad: f32, cw: f32, top: f32) {
+        let s = self.scale();
+        let px = |v: f32| v * s;
+        let t = self.theme;
+        let f = &self.fonts;
+        let e = &self.eng;
+        let hover = self.hover;
+
         // 目标帧率
-        let (ay, ah) = (px(84.0), px(140.0));
+        let (ay, ah) = (top, px(140.0));
         card(g, &t, pad, ay, cw, ah, t.card, px(8.0));
         g.text("目标帧率", &f.small, t.sub, pad + px(16.0), ay + px(10.0), px(150.0), px(22.0), Align::Near);
         let live = match e.live {
@@ -801,7 +965,7 @@ impl App {
         }
 
         // 开关或查找提示
-        let (by, bh) = (px(236.0), px(68.0));
+        let (by, bh) = (ay + ah + px(12.0), px(68.0));
         let rescan = e.state == St::Rescan;
         let hk = !rescan && hover == Some(Hit::Keep);
         card(g, &t, pad, by, cw, bh, if hk { t.card_hover } else { t.card }, px(8.0));
@@ -818,23 +982,11 @@ impl App {
                 "游戏开起来后自动解锁".to_string()
             };
             g.text(&subt, &f.small, t.sub, pad + px(16.0), by + px(34.0), cw - px(90.0), px(22.0), Align::Near);
-            let (kw, kh) = (px(40.0), px(20.0));
-            let (kx, ky) = (pad + cw - px(16.0) - kw, by + (bh - kh) / 2.0);
-            if e.keep {
-                g.fill_round(t.accent, kx, ky, kw, kh, kh / 2.0);
-                let d = kh - px(8.0);
-                g.fill_ellipse(t.on_accent, kx + kw - px(4.0) - d, ky + px(4.0), d, d);
-            } else {
-                g.stroke_round(t.sub, px(1.0), kx + 0.5, ky + 0.5, kw - 1.0, kh - 1.0, kh / 2.0);
-                let d = kh - px(10.0);
-                g.fill_ellipse(t.sub, kx + px(5.0), ky + px(5.0), d, d);
-            }
+            toggle_switch(g, &t, pad + cw - px(56.0), by + (bh - px(20.0)) / 2.0, e.keep, s);
             hits.push((Hit::Keep, [pad, by, cw, bh]));
         }
 
         // 详细信息
-        let (iy, ih) = (px(316.0), px(108.0));
-        card(g, &t, pad, iy, cw, ih, t.card, px(8.0));
         let file = if e.pid == 0 {
             "—"
         } else if e.adapted {
@@ -852,43 +1004,81 @@ impl App {
             ("引擎文件", file.to_string(), &f.val),
             ("游戏进程", procs, &f.val),
         ];
-        for (i, (label, val, font)) in rows.iter().enumerate() {
-            let ry = iy + px(36.0) * i as f32;
-            if i > 0 {
-                g.line(t.border, px(1.0), pad + px(16.0), ry, pad + cw - px(16.0), ry);
-            }
-            g.text(label, &f.small, t.sub, pad + px(16.0), ry, px(100.0), px(36.0), Align::Near);
-            g.text(val, font, t.text, pad + px(100.0), ry, cw - px(116.0), px(36.0), Align::Far);
-        }
+        info_card(g, &t, f, pad, by + bh + px(12.0), cw, s, &rows);
+    }
 
-        // 按钮
-        let (yb, hb) = (px(440.0), px(32.0));
-        let mut bx = pad;
-        for (hit, label) in [(Hit::Rescan, "重新查找地址"), (Hit::Log, "打开日志")] {
-            let bw = g.measure(label, &f.btn) + px(22.0);
-            button(g, &t, &f.btn, label, bx, yb, bw, hb, hover == Some(hit), px(5.0));
-            hits.push((hit, [bx, yb, bw, hb]));
-            bx += bw + px(8.0);
-        }
-        let ew = g.measure("退出", &f.btn) + px(28.0);
-        let ex = pad + cw - ew;
-        button(g, &t, &f.btn, "退出", ex, yb, ew, hb, hover == Some(Hit::Exit), px(5.0));
-        hits.push((Hit::Exit, [ex, yb, ew, hb]));
+    fn draw_photo(&self, g: &Gfx, hits: &mut Vec<(Hit, [f32; 4])>, pad: f32, cw: f32, top: f32) {
+        let s = self.scale();
+        let px = |v: f32| v * s;
+        let t = self.theme;
+        let f = &self.fonts;
+        let c = &self.cam;
+        let hover = self.hover;
 
-        // 底部提示，临时消息显示 5 秒
-        let foot = match &self.flash {
-            Some((m, at)) if at.elapsed().as_secs() < 5 => m.clone(),
-            _ => {
-                if e.resident {
-                    "常驻模式 · 关闭窗口后在托盘继续运行".to_string()
-                } else {
-                    "关闭窗口后在托盘继续运行 · 关游戏后自动退出".to_string()
-                }
+        // 隐藏界面
+        let (ay, ah) = (top, px(76.0));
+        let hv = hover == Some(Hit::HideUi);
+        card(g, &t, pad, ay, cw, ah, if hv { t.card_hover } else { t.card }, px(8.0));
+        g.text("隐藏游戏界面", &f.body, t.text, pad + px(16.0), ay + px(14.0), px(220.0), px(24.0), Align::Near);
+        let (sub, sc) = if c.hidden {
+            ("已隐藏 · 再按 F10 恢复", t.green)
+        } else {
+            match c.st {
+                CamSt::NoGame => ("游戏开起来后可用", t.sub),
+                CamSt::Searching if c.want_hidden => ("正在查找界面摄像机，找到后自动隐藏", t.blue),
+                CamSt::Searching => ("正在查找界面摄像机…", t.blue),
+                CamSt::NotFound => ("没找到界面摄像机 · 可点下方重新查找", t.amber),
+                _ => ("在游戏里按 F10 切换", t.sub),
             }
         };
-        g.text(&foot, &f.foot, t.sub, pad, px(482.0), cw, px(20.0), Align::Center);
+        g.text(sub, &f.small, sc, pad + px(16.0), ay + px(40.0), cw - px(90.0), px(22.0), Align::Near);
+        let on = c.hidden || (c.want_hidden && c.st == CamSt::Searching);
+        toggle_switch(g, &t, pad + cw - px(56.0), ay + (ah - px(20.0)) / 2.0, on, s);
+        hits.push((Hit::HideUi, [pad, ay, cw, ah]));
 
-        self.hits = hits;
+        // 说明
+        let camv = match c.st {
+            CamSt::NoGame => "—",
+            CamSt::Idle => "等游戏加载好后自动查找",
+            CamSt::Searching => "查找中…",
+            CamSt::Ready => "已找到 UICamera",
+            CamSt::NotFound => "没找到",
+        };
+        let rows: [(&str, String, &Font); 3] = [
+            ("快捷键", "F10 · 游戏在前台时生效".to_string(), &f.val),
+            ("界面摄像机", camv.to_string(), &f.val),
+            ("小提示", "界面隐藏时按钮仍能点到".to_string(), &f.val),
+        ];
+        info_card(g, &t, f, pad, ay + ah + px(12.0), cw, s, &rows);
+    }
+}
+
+/// Windows 11 风格的开关，x, y 为左上角
+fn toggle_switch(g: &Gfx, t: &Theme, x: f32, y: f32, on: bool, s: f32) {
+    let (kw, kh) = (40.0 * s, 20.0 * s);
+    if on {
+        g.fill_round(t.accent, x, y, kw, kh, kh / 2.0);
+        let d = kh - 8.0 * s;
+        g.fill_ellipse(t.on_accent, x + kw - 4.0 * s - d, y + 4.0 * s, d, d);
+    } else {
+        g.stroke_round(t.sub, s, x + 0.5, y + 0.5, kw - 1.0, kh - 1.0, kh / 2.0);
+        let d = kh - 10.0 * s;
+        g.fill_ellipse(t.sub, x + 5.0 * s, y + 5.0 * s, d, d);
+    }
+}
+
+/// 左侧名称，右侧值
+#[allow(clippy::too_many_arguments)]
+fn info_card(g: &Gfx, t: &Theme, f: &Fonts, x: f32, y: f32, w: f32, s: f32, rows: &[(&str, String, &Font)]) {
+    let rh = 36.0 * s;
+    card(g, t, x, y, w, rh * rows.len() as f32, t.card, 8.0 * s);
+    for (i, (label, val, font)) in rows.iter().enumerate() {
+        let ry = y + rh * i as f32;
+        if i > 0 {
+            g.line(t.border, s, x + 16.0 * s, ry, x + w - 16.0 * s, ry);
+        }
+        g.text(label, &f.small, t.sub, x + 16.0 * s, ry, 100.0 * s, rh, Align::Near);
+        g.text(val, font, t.text, x + 100.0 * s, ry, w - 116.0 * s, rh, Align::Far);
     }
 }
 
@@ -903,6 +1093,13 @@ fn button(g: &Gfx, t: &Theme, f: &Font, label: &str, x: f32, y: f32, w: f32, h: 
     g.fill_round(if hover { t.btn_hover } else { t.btn }, x, y, w, h, r);
     g.stroke_round(t.btn_border, 1.0, x + 0.5, y + 0.5, w - 1.0, h - 1.0, r);
     g.text(label, f, t.text, x, y, w, h, Align::Center);
+}
+
+/// 前台窗口变化时更新快捷键
+unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+    if let Some(a) = app() {
+        a.update_hotkey();
+    }
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -939,7 +1136,7 @@ pub fn run(resident: bool) {
             hIconSm: null_mut(),
         };
         RegisterClassExW(&wc);
-        let title = w("星布谷地 帧率解锁");
+        let title = w("星布谷地工具箱");
         let hwnd = CreateWindowExW(
             0,
             cls.as_ptr(),
@@ -964,6 +1161,15 @@ pub fn run(resident: bool) {
         a.add_tray();
         a.wm_taskbar = RegisterWindowMessageW(w("TaskbarCreated").as_ptr());
         a.eng.log_start();
+        a.hook = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            null_mut(),
+            Some(on_foreground),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        );
         SetTimer(hwnd, TIMER_ID, 500, None);
         a.show_panel();
 
@@ -991,6 +1197,19 @@ pub fn snapshot(args: &[String]) {
         let dpi = (96.0 * scale).round() as u32;
         let mut a = App::make(null_mut(), hinst, Engine::demo(kind), make_theme(mode == "dark"), dpi);
         a.load_icons();
+        if kind.starts_with("photo") {
+            a.tab = 1;
+            a.cam = match kind {
+                "photo-hidden" => UiCam::demo(CamSt::Ready, true),
+                "photo-search" => {
+                    let mut c = UiCam::demo(CamSt::Searching, false);
+                    c.want_hidden = true;
+                    c
+                }
+                "photo-none" => UiCam::demo(CamSt::NotFound, false),
+                _ => UiCam::demo(CamSt::Ready, false),
+            };
+        }
         if let Some(h) = args.get(4) {
             a.hover = match h.as_str() {
                 "seg" => Some(Hit::Seg(1)),

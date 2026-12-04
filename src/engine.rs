@@ -9,7 +9,7 @@ use windows_sys::Win32::Foundation::{GetLastError, HANDLE};
 pub const PRESETS: [i32; 6] = [60, 90, 120, 144, 165, -1];
 const GAME_EXE: &str = "PetitPlanet.exe";
 const DEFAULT_OFFSET: u64 = 0x1E01E60;
-const DEFAULT_HASH: &str = "0FEAD3335C0F4041B8919B5432FE4D29805CB246E0546FC8E610F7158CCA0157";
+pub const DEFAULT_HASH: &str ="0FEAD3335C0F4041B8919B5432FE4D29805CB246E0546FC8E610F7158CCA0157";
 
 pub fn fps_text(f: i32) -> String {
     if f < 0 {
@@ -228,6 +228,29 @@ impl Engine {
         if let Some(l) = &self.log {
             l.write(m);
         }
+    }
+
+    pub fn log_line(&self, m: &str) {
+        self.log(m);
+    }
+
+    /// 供其他模块共用进程句柄
+    pub fn game_ref(&self) -> Option<crate::uicam::GameRef> {
+        if self.h.is_null() || self.base == 0 || self.exited() {
+            return None;
+        }
+        Some(crate::uicam::GameRef {
+            h: self.h,
+            pid: self.pid,
+            base: self.base,
+            size: self.size,
+            known_build: self.hash.eq_ignore_ascii_case(DEFAULT_HASH),
+        })
+    }
+
+    /// 帧率地址已确认
+    pub fn game_loaded(&self) -> bool {
+        matches!(self.state, St::Hold | St::Paused)
     }
 
     pub fn log_path(&self) -> String {

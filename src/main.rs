@@ -1,10 +1,11 @@
-// 星布谷地帧率解锁
+// 星布谷地工具箱
 #![windows_subsystem = "windows"]
 
 mod engine;
 mod gdip;
 mod mem;
 mod ui;
+mod uicam;
 mod util;
 
 use std::ptr::{null, null_mut};
@@ -75,8 +76,8 @@ fn main() {
             } else {
                 MessageBoxW(
                     null_mut(),
-                    w("已经有一个帧率解锁程序在运行（可能是旧的 PowerShell 版）。\n请先在托盘里退出它，再打开这个。").as_ptr(),
-                    w("星布谷地帧率解锁").as_ptr(),
+                    w("已经有一个星布谷地工具箱（或旧的帧率解锁）在运行。\n请先在托盘里退出它，再打开这个。").as_ptr(),
+                    w("星布谷地工具箱").as_ptr(),
                     MB_OK | MB_ICONINFORMATION,
                 );
             }
