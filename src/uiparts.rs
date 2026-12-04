@@ -1,6 +1,6 @@
-// 单独隐藏界面元素：关闭根节点的 activeSelf，并将子树的 activeInHierarchy 缓存置 0
+// 单独隐藏界面元素：将根节点缩放改为 0.0001，对象保持激活，按钮快捷键仍可用
+// 缩放位于 TransformHierarchy 的 TRS 表，每项 48 字节
 // 外部写入不会触发重绘，需要小幅修改主画布的 planeDistance 再还原
-// 恢复时按父子关系重新计算缓存
 use crate::mem;
 use crate::uicam::{Ev, GameRef};
 use std::collections::HashMap;
@@ -19,11 +19,17 @@ pub const GO_VT_RVA: u64 = 0x1B04E50;
 // GameObject
 const OFF_COMPS: u64 = 0x30; // {类型, 组件指针}，每项 16 字节，第一个是 Transform
 const OFF_LAYER: usize = 0x40;
-const OFF_SELF: u64 = 0x46; // activeSelf
-const OFF_CACHED: u64 = 0x47; // activeInHierarchy
-const OFF_NAME: usize = 0x50;
+const OFF_CACHED: usize = 0x47; // activeInHierarchy
+const OFF_NAME: u64 = 0x50;
 // Transform
-const OFF_PARENT: u64 = 0x88;
+const OFF_TR_HIER: u64 = 0x30; // TransformHierarchy*
+const OFF_TR_INDEX: u64 = 0x38; // hierarchy 中的序号
+const OFF_PARENT: u64 = 0x88; // 父 Transform
+// TransformHierarchy
+const OFF_HIER_TRS: u64 = 0x18;
+const TRS_STRIDE: u64 = 48;
+const TRS_SCALE: u64 = 32;
+const TINY: f32 = 0.0001;
 // Canvas
 const OFF_CANVAS_MODE: u64 = 0x38; // 1 = Screen Space - Camera
 const OFF_CANVAS_PLANE: u64 = 0x1E8; // planeDistance
@@ -48,12 +54,11 @@ pub enum PSt {
     NotFound,
 }
 
-/// 根节点及其子树，自上而下排列
+/// orig 为隐藏前的缩放
 struct Target {
     root: u64,
-    root_parent: u64,
     name: String,
-    sub: Vec<(u64, u64)>,
+    orig: Option<[u8; 12]>,
 }
 
 fn read_u64(h: HANDLE, a: u64) -> Option<u64> {
@@ -65,21 +70,16 @@ fn read_u64(h: HANDLE, a: u64) -> Option<u64> {
     }
 }
 
-fn read_byte(h: HANDLE, a: u64) -> Option<u8> {
-    let mut b = [0u8; 1];
-    if mem::read_bytes(h, a, &mut b) {
-        Some(b[0])
-    } else {
-        None
-    }
+fn read_f32(h: HANDLE, a: u64) -> Option<f32> {
+    mem::read_i32(h, a).map(|v| f32::from_bits(v as u32))
 }
 
-fn write_byte(h: HANDLE, a: u64, v: u8) -> bool {
-    mem::write_bytes(h, a, &[v])
+fn f32at(b: &[u8], o: usize) -> f32 {
+    f32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
 }
 
 fn read_name(h: HANDLE, go: u64) -> Option<String> {
-    let p = read_u64(h, go + OFF_NAME as u64)?;
+    let p = read_u64(h, go + OFF_NAME)?;
     if p < 0x10000 {
         return None;
     }
@@ -91,8 +91,34 @@ fn read_name(h: HANDLE, go: u64) -> Option<String> {
     String::from_utf8(b[..n].to_vec()).ok()
 }
 
+/// 缩放的地址。序号会变化，每次重新读取并校验
+fn scale_addr(h: HANDLE, go: u64) -> Option<u64> {
+    let arr = read_u64(h, go + OFF_COMPS)?;
+    let tr = read_u64(h, arr + 8)?;
+    let hier = read_u64(h, tr + OFF_TR_HIER)?;
+    let idx = mem::read_i32(h, tr + OFF_TR_INDEX)?;
+    if tr < 0x10000 || hier < 0x10000 || !(0..1_000_000).contains(&idx) {
+        return None;
+    }
+    let trs = read_u64(h, hier + OFF_HIER_TRS)?;
+    if trs < 0x10000 {
+        return None;
+    }
+    let e = trs + idx as u64 * TRS_STRIDE;
+    let mut b = [0u8; 48];
+    if !mem::read_bytes(h, e, &mut b) {
+        return None;
+    }
+    let n: f32 = (0..4).map(|k| f32at(&b, 16 + k * 4)).map(|v| v * v).sum();
+    let s = f32at(&b, 32);
+    if (n - 1.0).abs() < 0.01 && s.is_finite() && s.abs() < 1000.0 {
+        Some(e + TRS_SCALE)
+    } else {
+        None
+    }
+}
+
 struct Node {
-    tr: u64,
     parent_go: u64,
     name: String,
     cached: u8,
@@ -102,10 +128,6 @@ struct Scan {
     targets: Vec<Option<Target>>,
     canvas: u64,
     canvas_vt: u64,
-}
-
-fn read_f32(h: HANDLE, a: u64) -> Option<f32> {
-    mem::read_i32(h, a).map(|v| f32::from_bits(v as u32))
 }
 
 /// 扫描堆内存查找界面元素
@@ -150,6 +172,7 @@ fn scan(pid: u32, go_vt: u64) -> Option<Scan> {
         drop(buf);
 
         let mut nodes: HashMap<u64, Node> = HashMap::new();
+        let mut go_tr: HashMap<u64, u64> = HashMap::new();
         let mut tr_go: HashMap<u64, u64> = HashMap::new();
         let mut gb = [0u8; 0x58];
         for &g in &gos {
@@ -166,17 +189,14 @@ fn scan(pid: u32, go_vt: u64) -> Option<Scan> {
                 _ => continue,
             };
             let name = read_name(h, g).unwrap_or_default();
-            nodes.insert(g, Node { tr, parent_go: 0, name, cached: gb[OFF_CACHED as usize] });
+            nodes.insert(g, Node { parent_go: 0, name, cached: gb[OFF_CACHED] });
+            go_tr.insert(g, tr);
             tr_go.insert(tr, g);
         }
-        let mut kids: HashMap<u64, Vec<u64>> = HashMap::new();
-        let keys: Vec<u64> = nodes.keys().copied().collect();
-        for g in keys {
-            let tr = nodes[&g].tr;
+        for (&g, &tr) in &go_tr {
             if let Some(p) = read_u64(h, tr + OFF_PARENT) {
                 if let Some(&pg) = tr_go.get(&p) {
                     nodes.get_mut(&g).unwrap().parent_go = pg;
-                    kids.entry(pg).or_default().push(g);
                 }
             }
         }
@@ -204,19 +224,7 @@ fn scan(pid: u32, go_vt: u64) -> Option<Scan> {
                     }
                 }
             }
-            out.push(best.map(|root| {
-                let mut sub = vec![(root, nodes[&root].parent_go)];
-                let mut i = 0;
-                while i < sub.len() && sub.len() < 2000 {
-                    if let Some(c) = kids.get(&sub[i].0) {
-                        for &k in c {
-                            sub.push((k, sub[i].0));
-                        }
-                    }
-                    i += 1;
-                }
-                Target { root, root_parent: nodes[&root].parent_go, name: nodes[&root].name.clone(), sub }
-            }));
+            out.push(best.map(|root| Target { root, name: nodes[&root].name.clone(), orig: None }));
         }
         // 主画布
         let (mut canvas, mut canvas_vt) = (0u64, 0u64);
@@ -345,28 +353,6 @@ impl UiParts {
         read_u64(h, t.root) == Some(self.go_vt) && read_name(h, t.root).as_deref() == Some(t.name.as_str())
     }
 
-    fn hide(h: HANDLE, t: &Target) {
-        write_byte(h, t.root + OFF_SELF, 0);
-        for &(g, _) in &t.sub {
-            write_byte(h, g + OFF_CACHED, 0);
-        }
-    }
-
-    /// 还原 activeSelf，自上而下重新计算 activeInHierarchy
-    fn show(h: HANDLE, t: &Target) {
-        write_byte(h, t.root + OFF_SELF, 1);
-        let parent_on = if t.root_parent == 0 { 1 } else { read_byte(h, t.root_parent + OFF_CACHED).unwrap_or(1) };
-        let mut on: HashMap<u64, u8> = HashMap::new();
-        on.insert(t.root, (parent_on != 0) as u8);
-        write_byte(h, t.root + OFF_CACHED, on[&t.root]);
-        for &(g, p) in t.sub.iter().skip(1) {
-            let me = read_byte(h, g + OFF_SELF).unwrap_or(1);
-            let v = (me != 0 && on.get(&p).copied().unwrap_or(1) != 0) as u8;
-            on.insert(g, v);
-            write_byte(h, g + OFF_CACHED, v);
-        }
-    }
-
     /// 每 0.5 秒调用，go_vt 未知时为 None
     pub fn tick(&mut self, g: Option<GameRef>, go_vt: Option<u64>, auto_ok: bool) -> Vec<Ev> {
         let mut ev = Vec::new();
@@ -410,7 +396,11 @@ impl UiParts {
                     self.applied = 0;
                     self.st = if self.found != 0 { PSt::Ready } else { PSt::NotFound };
                     ev.push(Ev::Log(if self.found != 0 {
-                        format!("分开隐藏：找到 {}{}。", names.join("、"), if cv != 0 { "（主画布也找到了，改完立即生效）" } else { "（没找到主画布，要动一下才生效）" })
+                        format!(
+                            "分开隐藏：找到 {}{}。",
+                            names.join("、"),
+                            if cv != 0 { "（主画布也找到了，改完立即生效）" } else { "（没找到主画布，要动一下才生效）" }
+                        )
                     } else {
                         "分开隐藏：没找到这几块界面（可能不在主界面）。".to_string()
                     }));
@@ -445,25 +435,39 @@ impl UiParts {
                 lost = true;
                 continue;
             }
-            let t = self.targets[i].as_ref().unwrap();
+            let t = self.targets[i].as_mut().unwrap();
+            let sa = match scale_addr(g.h, t.root) {
+                Some(a) => a,
+                None => continue,
+            };
             if self.want & bit != 0 {
-                let me = read_byte(g.h, t.root + OFF_SELF).unwrap_or(0);
-                let cached = read_byte(g.h, t.root + OFF_CACHED).unwrap_or(0);
-                if me != 0 || cached != 0 {
+                let mut cur = [0u8; 12];
+                if !mem::read_bytes(g.h, sa, &mut cur) {
+                    continue;
+                }
+                if f32at(&cur, 0).abs() > TINY * 10.0 {
+                    // 记录当前缩放后隐藏
                     if self.applied & bit != 0 {
                         self.reshown[i] += 1;
                         if self.reshown[i] <= 3 {
-                            ev.push(Ev::Log(format!("游戏把「{}」重新显示了，已再次隐藏。", PARTS[i].0)));
+                            ev.push(Ev::Log(format!("游戏把「{}」改回来了，已再次隐藏。", PARTS[i].0)));
                         }
                     } else {
                         ev.push(Ev::Log(format!("隐藏「{}」。", PARTS[i].0)));
                     }
-                    UiParts::hide(g.h, t);
+                    t.orig = Some(cur);
+                    let mut tiny = [0u8; 12];
+                    for k in 0..3 {
+                        tiny[k * 4..k * 4 + 4].copy_from_slice(&TINY.to_le_bytes());
+                    }
+                    mem::write_bytes(g.h, sa, &tiny);
                     changed = true;
                 }
                 self.applied |= bit;
             } else if self.applied & bit != 0 {
-                UiParts::show(g.h, t);
+                if let Some(o) = t.orig {
+                    mem::write_bytes(g.h, sa, &o);
+                }
                 self.applied &= !bit;
                 changed = true;
                 ev.push(Ev::Log(format!("恢复「{}」。", PARTS[i].0)));
@@ -514,10 +518,13 @@ impl UiParts {
         if let Some(g) = g {
             if g.pid == self.pid {
                 for i in 0..PARTS.len() {
-                    if self.applied & (1 << i) != 0 {
-                        if let Some(t) = &self.targets[i] {
-                            if self.valid(g.h, t) {
-                                UiParts::show(g.h, t);
+                    if self.applied & (1 << i) == 0 {
+                        continue;
+                    }
+                    if let Some(t) = &self.targets[i] {
+                        if self.valid(g.h, t) {
+                            if let (Some(sa), Some(o)) = (scale_addr(g.h, t.root), t.orig) {
+                                mem::write_bytes(g.h, sa, &o);
                                 ev.push(Ev::Log(format!("恢复「{}」。", PARTS[i].0)));
                             }
                         }
