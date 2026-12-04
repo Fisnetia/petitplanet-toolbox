@@ -276,7 +276,6 @@ pub struct UiParts {
     /// 待还原的 planeDistance
     nudged: Option<f32>,
     reshown: [u32; 5],
-    since: Instant,
     retry_at: Option<Instant>,
     pub found: u32,
 }
@@ -295,7 +294,6 @@ impl UiParts {
             canvas_vt: 0,
             nudged: None,
             reshown: [0; 5],
-            since: Instant::now(),
             retry_at: None,
             found: 0,
         }
@@ -427,8 +425,8 @@ impl UiParts {
                     }
                     self.applied = prev_applied & self.found;
                     self.st = if self.found != 0 { PSt::Ready } else { PSt::NotFound };
-                    // 未找全时 15 秒后重试
-                    self.retry_at = if fast && (self.want & !self.found) != 0 { Some(Instant::now() + Duration::from_secs(15)) } else { None };
+                    // 未找全时 5 秒后重试
+                    self.retry_at = if fast && (self.want & !self.found) != 0 { Some(Instant::now() + Duration::from_secs(5)) } else { None };
                     ev.push(Ev::Log(if self.found != 0 {
                         format!(
                             "分开隐藏：找到 {}{}。",
@@ -446,8 +444,8 @@ impl UiParts {
                 }
             }
         }
-        // 游戏加载 8 秒后自动查找，未找全时 15 秒后重试
-        if self.want != 0 && self.st == PSt::Idle && auto_ok && self.since.elapsed() > Duration::from_secs(8) {
+        // 游戏加载后开始查找
+        if self.want != 0 && self.st == PSt::Idle && auto_ok {
             self.search(&g);
         }
         if self.want != 0 && self.rx.is_none() && self.retry_at.map(|t| Instant::now() >= t).unwrap_or(false) {
@@ -524,7 +522,6 @@ impl UiParts {
         if lost {
             ev.push(Ev::Log("有几块界面被游戏重建了，重新查找。".to_string()));
             self.st = PSt::Idle;
-            self.since = Instant::now() - Duration::from_secs(8);
             if self.want != 0 {
                 self.search(&g);
             }

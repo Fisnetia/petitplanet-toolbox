@@ -66,7 +66,6 @@ pub struct UiCam {
     /// 第二项：是否读到对象表
     rx: Option<Receiver<(Option<Found>, bool)>>,
     retry_at: Option<Instant>,
-    since: Instant,
     auto_done: bool,
 }
 
@@ -220,7 +219,6 @@ impl UiCam {
             want_hidden: false,
             resets: 0,
             rx: None,
-            since: Instant::now(),
             auto_done: false,
             retry_at: None,
         }
@@ -314,7 +312,7 @@ impl UiCam {
             match rx.try_recv() {
                 Ok((res, fast)) => {
                     self.rx = None;
-                    self.retry_at = if res.is_none() && fast { Some(Instant::now() + Duration::from_secs(15)) } else { None };
+                    self.retry_at = if res.is_none() && fast { Some(Instant::now() + Duration::from_secs(5)) } else { None };
                     match res {
                         Some(f) => {
                             self.addr = f.addr;
@@ -343,8 +341,8 @@ impl UiCam {
                 }
             }
         }
-        // 游戏加载 8 秒后自动查找，未找到时每 15 秒重试
-        if self.st == CamSt::Idle && !self.auto_done && auto_ok && self.since.elapsed() > Duration::from_secs(8) {
+        // 未找到时每 5 秒重试
+        if self.st == CamSt::Idle && !self.auto_done && auto_ok {
             self.auto_done = true;
             self.search(&g);
         }
