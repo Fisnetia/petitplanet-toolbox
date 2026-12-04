@@ -1093,7 +1093,7 @@ impl App {
             hits.push((Hit::Part(i), [pad, ry, cw, rh]));
         }
         g.text(
-            "UID 立即生效，其余几块动一下鼠标或角色后生效",
+            "开关后立即生效 · 万一没反应，动一下鼠标或角色",
             &f.small,
             t.sub,
             pad + px(4.0),

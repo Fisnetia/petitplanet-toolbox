@@ -1,5 +1,6 @@
 // 单独隐藏界面元素：关闭根节点的 activeSelf，并将子树的 activeInHierarchy 缓存置 0
-// 画布重绘后生效，恢复时按父子关系重新计算缓存
+// 外部写入不会触发重绘，需要小幅修改主画布的 planeDistance 再还原
+// 恢复时按父子关系重新计算缓存
 use crate::mem;
 use crate::uicam::{Ev, GameRef};
 use std::collections::HashMap;
@@ -23,6 +24,10 @@ const OFF_CACHED: u64 = 0x47; // activeInHierarchy
 const OFF_NAME: usize = 0x50;
 // Transform
 const OFF_PARENT: u64 = 0x88;
+// Canvas
+const OFF_CANVAS_MODE: u64 = 0x38; // 1 = Screen Space - Camera
+const OFF_CANVAS_PLANE: u64 = 0x1E8; // planeDistance
+const NUDGE: f32 = 0.05;
 const UI_LAYER: i32 = 5;
 
 /// (名称, 界面路径后缀)
@@ -93,8 +98,18 @@ struct Node {
     cached: u8,
 }
 
+struct Scan {
+    targets: Vec<Option<Target>>,
+    canvas: u64,
+    canvas_vt: u64,
+}
+
+fn read_f32(h: HANDLE, a: u64) -> Option<f32> {
+    mem::read_i32(h, a).map(|v| f32::from_bits(v as u32))
+}
+
 /// 扫描堆内存查找界面元素
-fn scan(pid: u32, go_vt: u64) -> Option<Vec<Option<Target>>> {
+fn scan(pid: u32, go_vt: u64) -> Option<Scan> {
     unsafe {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         let h = OpenProcess(0x0010 | 0x0400, 0, pid);
@@ -203,8 +218,35 @@ fn scan(pid: u32, go_vt: u64) -> Option<Vec<Option<Target>>> {
                 Target { root, root_parent: nodes[&root].parent_go, name: nodes[&root].name.clone(), sub }
             }));
         }
+        // 主画布
+        let (mut canvas, mut canvas_vt) = (0u64, 0u64);
+        for (&g, n) in &nodes {
+            if n.name != "Canvas" || nodes.get(&n.parent_go).map(|p| p.name.as_str()) != Some("UIRoot") {
+                continue;
+            }
+            let mut gb = [0u8; 0x40];
+            if !mem::read_bytes(h, g, &mut gb) {
+                continue;
+            }
+            let c = OFF_COMPS as usize;
+            let arr = u64::from_le_bytes(gb[c..c + 8].try_into().unwrap());
+            let cnt = u16::from_le_bytes([gb[0x3C], gb[0x3D]]) as u64;
+            for k in 0..cnt.min(16) {
+                let comp = match read_u64(h, arr + k * 16 + 8) {
+                    Some(x) if x > 0x10000 => x,
+                    _ => continue,
+                };
+                let mode = mem::read_i32(h, comp + OFF_CANVAS_MODE);
+                let plane = read_f32(h, comp + OFF_CANVAS_PLANE).unwrap_or(0.0);
+                if mode == Some(1) && plane.is_finite() && plane > 0.01 && plane < 10000.0 {
+                    canvas = comp;
+                    canvas_vt = read_u64(h, comp).unwrap_or(0);
+                    break;
+                }
+            }
+        }
         CloseHandle(h);
-        Some(out)
+        Some(Scan { targets: out, canvas, canvas_vt })
     }
 }
 
@@ -217,7 +259,11 @@ pub struct UiParts {
     /// 当前已隐藏的项
     pub applied: u32,
     targets: Vec<Option<Target>>,
-    rx: Option<Receiver<Option<Vec<Option<Target>>>>>,
+    rx: Option<Receiver<Option<Scan>>>,
+    canvas: u64,
+    canvas_vt: u64,
+    /// 待还原的 planeDistance
+    nudged: Option<f32>,
     reshown: [u32; 5],
     since: Instant,
     pub found: u32,
@@ -233,6 +279,9 @@ impl UiParts {
             applied: 0,
             targets: (0..PARTS.len()).map(|_| None).collect(),
             rx: None,
+            canvas: 0,
+            canvas_vt: 0,
+            nudged: None,
             reshown: [0; 5],
             since: Instant::now(),
             found: 0,
@@ -265,6 +314,30 @@ impl UiParts {
         });
         self.rx = Some(rx);
         self.st = PSt::Searching;
+    }
+
+    fn canvas_ok(&self, h: HANDLE) -> bool {
+        self.canvas != 0 && read_u64(h, self.canvas) == Some(self.canvas_vt)
+    }
+
+    /// 修改 planeDistance 触发重绘，下次 tick 还原
+    fn nudge(&mut self, h: HANDLE) {
+        if self.nudged.is_some() || !self.canvas_ok(h) {
+            return;
+        }
+        if let Some(v) = read_f32(h, self.canvas + OFF_CANVAS_PLANE) {
+            if v.is_finite() && v > 0.01 && v < 10000.0 && mem::write_bytes(h, self.canvas + OFF_CANVAS_PLANE, &(v + NUDGE).to_le_bytes()) {
+                self.nudged = Some(v);
+            }
+        }
+    }
+
+    fn unnudge(&mut self, h: HANDLE) {
+        if let Some(v) = self.nudged.take() {
+            if self.canvas_ok(h) {
+                mem::write_bytes(h, self.canvas + OFF_CANVAS_PLANE, &v.to_le_bytes());
+            }
+        }
     }
 
     /// 切换场景后界面可能被重建
@@ -312,11 +385,18 @@ impl UiParts {
         if let Some(v) = go_vt {
             self.go_vt = v;
         }
+        self.unnudge(g.h);
         if let Some(rx) = &self.rx {
             match rx.try_recv() {
                 Ok(res) => {
                     self.rx = None;
-                    let t = res.unwrap_or_default();
+                    let (t, cv, cvt) = match res {
+                        Some(s) => (s.targets, s.canvas, s.canvas_vt),
+                        None => (Vec::new(), 0, 0),
+                    };
+                    self.canvas = cv;
+                    self.canvas_vt = cvt;
+                    self.nudged = None;
                     self.found = 0;
                     self.targets = (0..PARTS.len()).map(|_| None).collect();
                     let mut names = Vec::new();
@@ -330,7 +410,7 @@ impl UiParts {
                     self.applied = 0;
                     self.st = if self.found != 0 { PSt::Ready } else { PSt::NotFound };
                     ev.push(Ev::Log(if self.found != 0 {
-                        format!("分开隐藏：找到 {}。", names.join("、"))
+                        format!("分开隐藏：找到 {}{}。", names.join("、"), if cv != 0 { "（主画布也找到了，改完立即生效）" } else { "（没找到主画布，要动一下才生效）" })
                     } else {
                         "分开隐藏：没找到这几块界面（可能不在主界面）。".to_string()
                     }));
@@ -350,6 +430,7 @@ impl UiParts {
             return ev;
         }
         let mut lost = false;
+        let mut changed = false;
         for i in 0..PARTS.len() {
             let bit = 1u32 << i;
             let ok = match &self.targets[i] {
@@ -378,13 +459,18 @@ impl UiParts {
                         ev.push(Ev::Log(format!("隐藏「{}」。", PARTS[i].0)));
                     }
                     UiParts::hide(g.h, t);
+                    changed = true;
                 }
                 self.applied |= bit;
             } else if self.applied & bit != 0 {
                 UiParts::show(g.h, t);
                 self.applied &= !bit;
+                changed = true;
                 ev.push(Ev::Log(format!("恢复「{}」。", PARTS[i].0)));
             }
+        }
+        if changed {
+            self.nudge(g.h);
         }
         if lost {
             ev.push(Ev::Log("有几块界面被游戏重建了，重新查找。".to_string()));
@@ -408,8 +494,6 @@ impl UiParts {
             if on && matches!(self.st, PSt::Idle | PSt::NotFound) {
                 self.search(&g);
                 ev.push(Ev::Flash("正在查找这几块界面（十几秒），找到后自动隐藏".to_string()));
-            } else if on && i != 0 {
-                ev.push(Ev::Flash("动一下鼠标或角色后生效".to_string()));
             }
         }
         ev
@@ -440,6 +524,13 @@ impl UiParts {
                     }
                 }
                 self.applied = 0;
+                // 退出前没有下一次 tick，在这里还原
+                self.unnudge(g.h);
+                if !ev.is_empty() {
+                    self.nudge(g.h);
+                    std::thread::sleep(Duration::from_millis(150));
+                    self.unnudge(g.h);
+                }
             }
         }
         ev
