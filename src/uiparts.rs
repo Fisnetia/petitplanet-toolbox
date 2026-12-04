@@ -128,9 +128,12 @@ struct Scan {
     targets: Vec<Option<Target>>,
     canvas: u64,
     canvas_vt: u64,
+    go_vt: u64,
+    /// 来自对象表
+    fast: bool,
 }
 
-/// 扫描堆内存查找界面元素
+/// 扫描堆内存查找界面元素，对象表不可用时使用
 fn scan(pid: u32, go_vt: u64) -> Option<Scan> {
     unsafe {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
@@ -254,7 +257,7 @@ fn scan(pid: u32, go_vt: u64) -> Option<Scan> {
             }
         }
         CloseHandle(h);
-        Some(Scan { targets: out, canvas, canvas_vt })
+        Some(Scan { targets: out, canvas, canvas_vt, go_vt, fast: false })
     }
 }
 
@@ -274,6 +277,7 @@ pub struct UiParts {
     nudged: Option<f32>,
     reshown: [u32; 5],
     since: Instant,
+    retry_at: Option<Instant>,
     pub found: u32,
 }
 
@@ -292,6 +296,7 @@ impl UiParts {
             nudged: None,
             reshown: [0; 5],
             since: Instant::now(),
+            retry_at: None,
             found: 0,
         }
     }
@@ -312,13 +317,26 @@ impl UiParts {
     }
 
     fn search(&mut self, g: &GameRef) {
-        if self.rx.is_some() || self.go_vt == 0 {
+        if self.rx.is_some() {
             return;
         }
         let (tx, rx) = channel();
-        let (pid, vt) = (g.pid, self.go_vt);
+        let (pid, vt, base, size, known) = (g.pid, self.go_vt, g.base, g.size, g.known_build);
         std::thread::spawn(move || {
-            let _ = tx.send(scan(pid, vt));
+            // 优先读对象表，失败再扫描内存
+            let fast = crate::scene::snapshot(pid, base, size, known).map(|s| Scan {
+                targets: s.parts.into_iter().map(|p| p.map(|(root, name)| Target { root, name, orig: None })).collect(),
+                canvas: s.canvas.map(|c| c.0).unwrap_or(0),
+                canvas_vt: s.canvas.map(|c| c.1).unwrap_or(0),
+                go_vt: s.go_vt,
+                fast: true,
+            });
+            let res = match fast {
+                Some(s) => Some(s),
+                None if vt != 0 => scan(pid, vt),
+                None => None,
+            };
+            let _ = tx.send(res);
         });
         self.rx = Some(rx);
         self.st = PSt::Searching;
@@ -376,10 +394,24 @@ impl UiParts {
             match rx.try_recv() {
                 Ok(res) => {
                     self.rx = None;
-                    let (t, cv, cvt) = match res {
-                        Some(s) => (s.targets, s.canvas, s.canvas_vt),
-                        None => (Vec::new(), 0, 0),
+                    let (mut t, cv, cvt, fast) = match res {
+                        Some(s) => {
+                            if s.go_vt != 0 {
+                                self.go_vt = s.go_vt;
+                            }
+                            (s.targets, s.canvas, s.canvas_vt, s.fast)
+                        }
+                        None => (Vec::new(), 0, 0, false),
                     };
+                    // 同一对象保留之前记录的缩放
+                    for (i, x) in t.iter_mut().enumerate() {
+                        if let (Some(new), Some(Some(old))) = (x.as_mut(), self.targets.get(i)) {
+                            if new.root == old.root {
+                                new.orig = old.orig;
+                            }
+                        }
+                    }
+                    let prev_applied = self.applied;
                     self.canvas = cv;
                     self.canvas_vt = cvt;
                     self.nudged = None;
@@ -393,8 +425,10 @@ impl UiParts {
                         }
                         self.targets[i] = x;
                     }
-                    self.applied = 0;
+                    self.applied = prev_applied & self.found;
                     self.st = if self.found != 0 { PSt::Ready } else { PSt::NotFound };
+                    // 未找全时 15 秒后重试
+                    self.retry_at = if fast && (self.want & !self.found) != 0 { Some(Instant::now() + Duration::from_secs(15)) } else { None };
                     ev.push(Ev::Log(if self.found != 0 {
                         format!(
                             "分开隐藏：找到 {}{}。",
@@ -412,8 +446,12 @@ impl UiParts {
                 }
             }
         }
-        // 游戏加载 25 秒后自动查找
-        if self.want != 0 && self.st == PSt::Idle && auto_ok && self.since.elapsed() > Duration::from_secs(25) {
+        // 游戏加载 8 秒后自动查找，未找全时 15 秒后重试
+        if self.want != 0 && self.st == PSt::Idle && auto_ok && self.since.elapsed() > Duration::from_secs(8) {
+            self.search(&g);
+        }
+        if self.want != 0 && self.rx.is_none() && self.retry_at.map(|t| Instant::now() >= t).unwrap_or(false) {
+            self.retry_at = None;
             self.search(&g);
         }
         if self.st != PSt::Ready {
@@ -444,6 +482,13 @@ impl UiParts {
                 let mut cur = [0u8; 12];
                 if !mem::read_bytes(g.h, sa, &mut cur) {
                     continue;
+                }
+                if t.orig.is_none() && f32at(&cur, 0).abs() <= TINY * 10.0 {
+                    let mut one = [0u8; 12];
+                    for k in 0..3 {
+                        one[k * 4..k * 4 + 4].copy_from_slice(&1.0f32.to_le_bytes());
+                    }
+                    t.orig = Some(one);
                 }
                 if f32at(&cur, 0).abs() > TINY * 10.0 {
                     // 记录当前缩放后隐藏
@@ -479,7 +524,7 @@ impl UiParts {
         if lost {
             ev.push(Ev::Log("有几块界面被游戏重建了，重新查找。".to_string()));
             self.st = PSt::Idle;
-            self.since = Instant::now() - Duration::from_secs(25);
+            self.since = Instant::now() - Duration::from_secs(8);
             if self.want != 0 {
                 self.search(&g);
             }

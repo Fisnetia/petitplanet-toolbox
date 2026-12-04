@@ -4,6 +4,7 @@
 mod engine;
 mod gdip;
 mod mem;
+mod scene;
 mod ui;
 mod uicam;
 mod uiparts;
@@ -45,6 +46,38 @@ fn main() {
             _ => {}
         }
         std::thread::sleep(std::time::Duration::from_secs(8));
+        return;
+    }
+    // 调试：读取对象表并记录耗时
+    if args.first().map(|a| a == "--scene-test").unwrap_or(false) {
+        let mut s = String::new();
+        if let Some(pid) = mem::find_process("PetitPlanet.exe") {
+            let h = mem::open_game(pid);
+            if let Some((base, size, _)) = mem::find_module(h, "UnityPlayer.dll") {
+                for known in [true, false] {
+                    match scene::snapshot(pid, base, size, known) {
+                        Some(sn) => {
+                            s += &format!(
+                                "known={} {:.2}s go_vt=+0x{:X} camera={:?} canvas={:?} parts={:?}\r\n",
+                                known,
+                                sn.secs,
+                                sn.go_vt.wrapping_sub(base),
+                                sn.ui_camera.map(|c| (format!("0x{:X}", c.0), format!("vt+0x{:X}", c.1.wrapping_sub(base)), format!("mask 0x{:X}", c.2))),
+                                sn.canvas.map(|c| format!("0x{:X}", c.0)),
+                                sn.parts.iter().map(|p| p.as_ref().map(|x| x.1.clone())).collect::<Vec<_>>()
+                            )
+                        }
+                        None => s += &format!("known={} snapshot failed\r\n", known),
+                    }
+                }
+            } else {
+                s += "UnityPlayer.dll not found (no admin?)\r\n";
+            }
+            mem::close(h);
+        } else {
+            s += "game not running\r\n";
+        }
+        let _ = std::fs::write(args.get(1).cloned().unwrap_or_else(|| "scene-test.txt".into()), s);
         return;
     }
     let resident = args.iter().any(|a| a.eq_ignore_ascii_case("--resident"));

@@ -1,5 +1,5 @@
 // 隐藏界面：UICamera 只渲染 UI 图层，将其 cullingMask 置 0，恢复时写回原值
-// 查找摄像机需要扫描内存，在后台线程执行
+// 对象表不可用时在后台线程扫描内存
 use crate::mem;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
@@ -12,15 +12,15 @@ use windows_sys::Win32::System::Threading::{
 };
 
 /// 已知版本（engine::DEFAULT_HASH）中 Camera 的虚表 RVA，其他版本按字段特征匹配
-const CAMERA_VT_RVA: u64 = 0x1B07430;
+pub(crate) const CAMERA_VT_RVA: u64 = 0x1B07430;
 // 偏移来自 Camera::Transfer 等序列化函数
 const OFF_GO: u64 = 0x28; // Component::m_GameObject
 const OFF_GO_NAME: u64 = 0x50; // GameObject 名称指针
 const OFF_RECT: usize = 0x434; // Camera::m_NormalizedViewPortRect
-const OFF_MASK: u64 = 0x444; // Camera::m_CullingMask
+pub(crate) const OFF_MASK: u64 = 0x444; // Camera::m_CullingMask
 const OFF_NEAR: usize = 0x46C;
 const OFF_FAR: usize = 0x470;
-const SPAN: usize = 0x480;
+pub(crate) const SPAN: usize = 0x480;
 const CAM_NAME: &[u8] = b"UICamera\0";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -63,7 +63,9 @@ pub struct UiCam {
     pub hidden: bool,
     pub want_hidden: bool,
     pub resets: u32,
-    rx: Option<Receiver<Option<Found>>>,
+    /// 第二项：是否读到对象表
+    rx: Option<Receiver<(Option<Found>, bool)>>,
+    retry_at: Option<Instant>,
     since: Instant,
     auto_done: bool,
 }
@@ -100,7 +102,7 @@ fn f32at(b: &[u8], o: usize) -> f32 {
 }
 
 /// 按视口和裁剪面粗筛摄像机
-fn looks_like_camera(b: &[u8], i: usize) -> bool {
+pub(crate) fn looks_like_camera(b: &[u8], i: usize) -> bool {
     let r = [f32at(b, i + OFF_RECT), f32at(b, i + OFF_RECT + 4), f32at(b, i + OFF_RECT + 8), f32at(b, i + OFF_RECT + 12)];
     let (near, far) = (f32at(b, i + OFF_NEAR), f32at(b, i + OFF_FAR));
     r.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v))
@@ -220,6 +222,7 @@ impl UiCam {
             rx: None,
             since: Instant::now(),
             auto_done: false,
+            retry_at: None,
         }
     }
 
@@ -258,7 +261,12 @@ impl UiCam {
         let (tx, rx) = channel();
         let (pid, base, size, known) = (g.pid, g.base, g.size, g.known_build);
         std::thread::spawn(move || {
-            let _ = tx.send(scan(pid, base, size, known));
+            // 优先读对象表，失败再扫描内存
+            let res = match crate::scene::snapshot(pid, base, size, known) {
+                Some(s) => (s.ui_camera.map(|(addr, vt, mask)| Found { addr, vt, mask, secs: s.secs }), true),
+                None => (scan(pid, base, size, known), false),
+            };
+            let _ = tx.send(res);
         });
         self.rx = Some(rx);
         self.st = CamSt::Searching;
@@ -304,8 +312,9 @@ impl UiCam {
         }
         if let Some(rx) = &self.rx {
             match rx.try_recv() {
-                Ok(res) => {
+                Ok((res, fast)) => {
                     self.rx = None;
+                    self.retry_at = if res.is_none() && fast { Some(Instant::now() + Duration::from_secs(15)) } else { None };
                     match res {
                         Some(f) => {
                             self.addr = f.addr;
@@ -334,9 +343,13 @@ impl UiCam {
                 }
             }
         }
-        // 游戏加载 20 秒后自动查找
-        if self.st == CamSt::Idle && !self.auto_done && auto_ok && self.since.elapsed() > Duration::from_secs(20) {
+        // 游戏加载 8 秒后自动查找，未找到时每 15 秒重试
+        if self.st == CamSt::Idle && !self.auto_done && auto_ok && self.since.elapsed() > Duration::from_secs(8) {
             self.auto_done = true;
+            self.search(&g);
+        }
+        if self.st == CamSt::NotFound && self.retry_at.map(|t| Instant::now() >= t).unwrap_or(false) {
+            self.retry_at = None;
             self.search(&g);
         }
         // 隐藏期间保持为 0，摄像机重建后重新查找

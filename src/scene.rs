@@ -1,0 +1,344 @@
+// 通过 Unity 的实例 ID 表（Object::ms_IDToPointer）查找对象，避免扫描整个堆
+// 表头 {槽数组指针, 掩码, 对象数} 在 .data 中按结构特征定位，不依赖版本
+// 槽 24 字节：{u64 hash, i32 id, Object*}
+// 运行时创建的对象 ID 为负，只取这些
+use crate::mem;
+use crate::uicam;
+use crate::uiparts::PARTS;
+use std::collections::HashMap;
+use std::time::Instant;
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentThread, OpenProcess, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+};
+
+// 已知版本（engine::DEFAULT_HASH）的虚表 RVA
+const GO_VT_RVA: u64 = 0x1B04E50;
+const NODE: u64 = 24;
+// GameObject
+const OFF_COMPS: u64 = 0x30;
+const OFF_NCOMP: usize = 0x3C;
+const OFF_LAYER: usize = 0x40;
+const OFF_CACHED: usize = 0x47;
+const OFF_NAME: usize = 0x50;
+// Component / Transform / Canvas
+const OFF_COMP_GO: u64 = 0x28;
+const OFF_PARENT: u64 = 0x88;
+const OFF_CANVAS_MODE: u64 = 0x38;
+const OFF_CANVAS_PLANE: u64 = 0x1E8;
+const UI_LAYER: i32 = 5;
+
+pub struct Snapshot {
+    pub go_vt: u64,
+    /// (地址, 虚表, 当前图层)
+    pub ui_camera: Option<(u64, u64, u32)>,
+    /// 顺序同 uiparts::PARTS
+    pub parts: Vec<Option<(u64, String)>>,
+    /// (地址, 虚表)
+    pub canvas: Option<(u64, u64)>,
+    pub secs: f32,
+}
+
+fn read_u64(h: HANDLE, a: u64) -> Option<u64> {
+    let mut b = [0u8; 8];
+    if mem::read_bytes(h, a, &mut b) {
+        Some(u64::from_le_bytes(b))
+    } else {
+        None
+    }
+}
+
+fn heap_ptr(p: u64) -> bool {
+    p > 0x10000 && p < 0x7FFF_FFFF_FFFF
+}
+
+fn read_str(h: HANDLE, p: u64) -> Option<String> {
+    if !heap_ptr(p) {
+        return None;
+    }
+    let mut b = [0u8; 96];
+    if !mem::read_bytes(h, p, &mut b) {
+        return None;
+    }
+    let n = b.iter().position(|&c| c == 0)?;
+    String::from_utf8(b[..n].to_vec()).ok()
+}
+
+/// UnityPlayer.dll 的 .data 和 .rdata 范围
+fn sections(h: HANDLE, base: u64) -> Option<((u64, u64), (u64, u64))> {
+    let mut hdr = vec![0u8; 0x1000];
+    if !mem::read_bytes(h, base, &mut hdr) {
+        return None;
+    }
+    let pe = u32::from_le_bytes(hdr[0x3C..0x40].try_into().ok()?) as usize;
+    let n = u16::from_le_bytes(hdr[pe + 6..pe + 8].try_into().ok()?) as usize;
+    let opt = u16::from_le_bytes(hdr[pe + 20..pe + 22].try_into().ok()?) as usize;
+    let (mut data, mut rdata) = (None, None);
+    for k in 0..n {
+        let o = pe + 24 + opt + k * 40;
+        if o + 40 > hdr.len() {
+            break;
+        }
+        let vs = u32::from_le_bytes(hdr[o + 8..o + 12].try_into().ok()?) as u64;
+        let va = u32::from_le_bytes(hdr[o + 12..o + 16].try_into().ok()?) as u64;
+        match &hdr[o..o + 8] {
+            b".data\0\0\0" => data = Some((base + va, base + va + vs)),
+            b".rdata\0\0" => rdata = Some((base + va, base + va + vs)),
+            _ => {}
+        }
+    }
+    Some((data?, rdata?))
+}
+
+/// 返回所有 ID 为负的对象
+fn runtime_objects(h: HANDLE, base: u64, size: u64, rdata: (u64, u64), data: (u64, u64)) -> Option<Vec<u64>> {
+    let dlen = (data.1 - data.0) as usize;
+    if dlen == 0 || dlen > (16 << 20) {
+        return None;
+    }
+    let mut d = vec![0u8; dlen];
+    if !mem::read_bytes(h, data.0, &mut d) {
+        return None;
+    }
+    // 掩码 = (槽数 - 1) * 8
+    let mut best: Option<(u64, u64, u32)> = None;
+    let mut hdr = [0u8; 16];
+    for o in (0..dlen.saturating_sub(8)).step_by(8) {
+        let q = u64::from_le_bytes(d[o..o + 8].try_into().unwrap());
+        if !heap_ptr(q) || (q >= base && q < base + size) {
+            continue;
+        }
+        if !mem::read_bytes(h, q, &mut hdr) {
+            continue;
+        }
+        let buckets = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
+        let mask = u32::from_le_bytes(hdr[8..12].try_into().unwrap()) as u64;
+        let cnt = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
+        if !heap_ptr(buckets) || mask % 8 != 0 {
+            continue;
+        }
+        let nodes = mask / 8 + 1;
+        if !nodes.is_power_of_two() || nodes < 4096 || nodes > (1 << 25) || cnt as u64 > nodes || cnt < 1000 {
+            continue;
+        }
+        if best.map(|b| cnt > b.2).unwrap_or(true) {
+            // 抽查前 256 个槽，对象的虚表应在 UnityPlayer 内
+            let mut s = vec![0u8; (256 * NODE) as usize];
+            if !mem::read_bytes(h, buckets, &mut s) {
+                continue;
+            }
+            let (mut good, mut bad) = (0, 0);
+            for i in 0..256usize {
+                let e = &s[i * NODE as usize..(i + 1) * NODE as usize];
+                if u32::from_le_bytes(e[0..4].try_into().unwrap()) >= 0xFFFF_FFFE {
+                    continue;
+                }
+                let p = u64::from_le_bytes(e[16..24].try_into().unwrap());
+                match read_u64(h, p) {
+                    Some(vt) if vt >= rdata.0 && vt < rdata.1 => good += 1,
+                    _ => bad += 1,
+                }
+            }
+            if good >= 20 && bad * 10 <= good {
+                best = Some((buckets, nodes, cnt));
+            }
+        }
+    }
+    let (buckets, nodes, _) = best?;
+    let mut out = Vec::new();
+    let per = 43_690u64; // 约 1 MB
+    let mut buf = vec![0u8; (per * NODE) as usize];
+    let mut i = 0u64;
+    while i < nodes {
+        let n = per.min(nodes - i);
+        let bytes = (n * NODE) as usize;
+        if mem::read_bytes(h, buckets + i * NODE, &mut buf[..bytes]) {
+            for k in 0..n as usize {
+                let e = &buf[k * NODE as usize..(k + 1) * NODE as usize];
+                if u32::from_le_bytes(e[0..4].try_into().unwrap()) >= 0xFFFF_FFFE {
+                    continue;
+                }
+                let id = i32::from_le_bytes(e[8..12].try_into().unwrap());
+                let p = u64::from_le_bytes(e[16..24].try_into().unwrap());
+                if id < 0 && heap_ptr(p) {
+                    out.push(p);
+                }
+            }
+        }
+        i += n;
+    }
+    Some(out)
+}
+
+/// 首个组件的 m_GameObject 指回自身
+fn is_go(h: HANDLE, o: u64) -> bool {
+    let mut b = [0u8; 0x40];
+    if !mem::read_bytes(h, o, &mut b) {
+        return false;
+    }
+    let c = OFF_COMPS as usize;
+    let arr = u64::from_le_bytes(b[c..c + 8].try_into().unwrap());
+    let n = u16::from_le_bytes([b[OFF_NCOMP], b[OFF_NCOMP + 1]]);
+    if !heap_ptr(arr) || n == 0 || n > 64 {
+        return false;
+    }
+    match read_u64(h, arr + 8) {
+        Some(c) if heap_ptr(c) => read_u64(h, c + OFF_COMP_GO) == Some(o),
+        _ => false,
+    }
+}
+
+struct Node {
+    tr: u64,
+    parent_go: u64,
+    name: String,
+    cached: u8,
+    comps: (u64, u16),
+}
+
+/// 读取对象表，查找 UICamera、可隐藏的界面和主画布
+pub fn snapshot(pid: u32, base: u64, size: u64, known: bool) -> Option<Snapshot> {
+    let t0 = Instant::now();
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        let h = OpenProcess(0x0010 | 0x0400, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let r = snapshot_inner(h, base, size, known);
+        CloseHandle(h);
+        r.map(|mut s| {
+            s.secs = t0.elapsed().as_secs_f32();
+            s
+        })
+    }
+}
+
+fn snapshot_inner(h: HANDLE, base: u64, size: u64, known: bool) -> Option<Snapshot> {
+    let (data, rdata) = sections(h, base)?;
+    let objs = runtime_objects(h, base, size, rdata, data)?;
+
+    // 未知版本按出现次数推断 GameObject 虚表
+    let mut vts: Vec<u64> = Vec::with_capacity(objs.len());
+    let mut by_vt: HashMap<u64, (usize, Vec<u64>)> = HashMap::new();
+    for &o in &objs {
+        let vt = read_u64(h, o).unwrap_or(0);
+        vts.push(vt);
+        if vt >= rdata.0 && vt < rdata.1 {
+            let e = by_vt.entry(vt).or_insert((0, Vec::new()));
+            e.0 += 1;
+            if e.1.len() < 6 {
+                e.1.push(o);
+            }
+        }
+    }
+    let go_vt = if known {
+        base + GO_VT_RVA
+    } else {
+        let mut list: Vec<(&u64, &(usize, Vec<u64>))> = by_vt.iter().collect();
+        list.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+        *list.iter().take(30).find(|(_, (_, s))| s.iter().all(|&o| is_go(h, o)))?.0
+    };
+    let cam_vt = if known { Some(base + uicam::CAMERA_VT_RVA) } else { None };
+
+    let mut nodes: HashMap<u64, Node> = HashMap::new();
+    let mut tr_go: HashMap<u64, u64> = HashMap::new();
+    let mut ui_camera = None;
+    let mut gb = [0u8; 0x58];
+    for (k, &o) in objs.iter().enumerate() {
+        if vts[k] != go_vt || !mem::read_bytes(h, o, &mut gb) {
+            continue;
+        }
+        if i32::from_le_bytes(gb[OFF_LAYER..OFF_LAYER + 4].try_into().unwrap()) != UI_LAYER {
+            continue;
+        }
+        let arr = u64::from_le_bytes(gb[0x30..0x38].try_into().unwrap());
+        let n = u16::from_le_bytes([gb[OFF_NCOMP], gb[OFF_NCOMP + 1]]);
+        let tr = match read_u64(h, arr + 8) {
+            Some(t) if heap_ptr(t) => t,
+            _ => continue,
+        };
+        let name = read_str(h, u64::from_le_bytes(gb[OFF_NAME..OFF_NAME + 8].try_into().unwrap())).unwrap_or_default();
+        nodes.insert(o, Node { tr, parent_go: 0, name, cached: gb[OFF_CACHED], comps: (arr, n) });
+        tr_go.insert(tr, o);
+    }
+    let keys: Vec<u64> = nodes.keys().copied().collect();
+    for g in keys {
+        let tr = nodes[&g].tr;
+        if let Some(p) = read_u64(h, tr + OFF_PARENT) {
+            if let Some(&pg) = tr_go.get(&p) {
+                nodes.get_mut(&g).unwrap().parent_go = pg;
+            }
+        }
+    }
+
+    // UICamera
+    let mut cbuf = vec![0u8; uicam::SPAN];
+    for n in nodes.values() {
+        if n.name != "UICamera" {
+            continue;
+        }
+        for k in 1..n.comps.1.min(16) as u64 {
+            let c = match read_u64(h, n.comps.0 + k * 16 + 8) {
+                Some(c) if heap_ptr(c) => c,
+                _ => continue,
+            };
+            let vt = read_u64(h, c).unwrap_or(0);
+            let is_cam = match cam_vt {
+                Some(v) => vt == v,
+                None => mem::read_bytes(h, c, &mut cbuf) && uicam::looks_like_camera(&cbuf, 0),
+            };
+            if is_cam {
+                let mask = mem::read_i32(h, c + uicam::OFF_MASK).unwrap_or(0) as u32;
+                if mask != 0 {
+                    ui_camera = Some((c, vt, mask));
+                }
+            }
+        }
+    }
+
+    // 按路径后缀匹配，多个时取正在显示的
+    let ends_with = |g: u64, suffix: &str| -> bool {
+        let mut cur = g;
+        for seg in suffix.rsplit('/') {
+            match nodes.get(&cur) {
+                Some(n) if n.name == seg => cur = n.parent_go,
+                _ => return false,
+            }
+        }
+        true
+    };
+    let mut parts = Vec::new();
+    for (_, suffix) in PARTS.iter() {
+        let last = suffix.rsplit('/').next().unwrap();
+        let mut best: Option<u64> = None;
+        for (&g, n) in &nodes {
+            if n.name == last && ends_with(g, suffix) && (best.is_none() || (n.cached == 1 && nodes[&best.unwrap()].cached != 1)) {
+                best = Some(g);
+            }
+        }
+        parts.push(best.map(|g| (g, nodes[&g].name.clone())));
+    }
+
+    // 主画布 UIRoot/Canvas，Screen Space - Camera 模式
+    let mut canvas = None;
+    for n in nodes.values() {
+        if n.name != "Canvas" || nodes.get(&n.parent_go).map(|p| p.name.as_str()) != Some("UIRoot") {
+            continue;
+        }
+        for k in 0..n.comps.1.min(16) as u64 {
+            let c = match read_u64(h, n.comps.0 + k * 16 + 8) {
+                Some(c) if heap_ptr(c) => c,
+                _ => continue,
+            };
+            let mode = mem::read_i32(h, c + OFF_CANVAS_MODE);
+            let plane = mem::read_i32(h, c + OFF_CANVAS_PLANE).map(|v| f32::from_bits(v as u32)).unwrap_or(0.0);
+            if mode == Some(1) && plane.is_finite() && plane > 0.01 && plane < 10000.0 {
+                canvas = Some((c, read_u64(h, c).unwrap_or(0)));
+                break;
+            }
+        }
+    }
+
+    Some(Snapshot { go_vt, ui_camera, parts, canvas, secs: 0.0 })
+}
