@@ -1,4 +1,4 @@
-// 单独隐藏界面元素：将根节点缩放改为 0.0001，对象保持激活，按钮快捷键仍可用
+// 单独隐藏界面元素：将根节点缩放置 0，对象保持激活，按钮快捷键仍可用
 // 缩放位于 TransformHierarchy 的 TRS 表，每项 48 字节
 // 外部写入不会触发重绘，需要小幅修改主画布的 planeDistance 再还原
 use crate::mem;
@@ -29,7 +29,10 @@ const OFF_PARENT: u64 = 0x88; // 父 Transform
 const OFF_HIER_TRS: u64 = 0x18;
 const TRS_STRIDE: u64 = 48;
 const TRS_SCALE: u64 = 32;
-const TINY: f32 = 0.0001;
+/// 隐藏时写入的缩放
+const HIDDEN: f32 = 0.0;
+/// 低于该值视为已隐藏
+const HIDDEN_BELOW: f32 = 0.001;
 // Canvas
 const OFF_CANVAS_MODE: u64 = 0x38; // 1 = Screen Space - Camera
 const OFF_CANVAS_PLANE: u64 = 0x1E8; // planeDistance
@@ -514,7 +517,7 @@ impl UiParts {
                 if !mem::read_bytes(g.h, sa, &mut cur) {
                     continue;
                 }
-                if t.orig.is_none() && f32at(&cur, 0).abs() <= TINY * 10.0 {
+                if t.orig.is_none() && f32at(&cur, 0).abs() <= HIDDEN_BELOW {
                     // 上次未正常退出，原始缩放按 1 处理
                     let mut one = [0u8; 12];
                     for k in 0..3 {
@@ -522,7 +525,7 @@ impl UiParts {
                     }
                     t.orig = Some(one);
                 }
-                if f32at(&cur, 0).abs() > TINY * 10.0 {
+                if f32at(&cur, 0).abs() > HIDDEN_BELOW {
                     // 记录当前缩放后隐藏
                     if self.slot_applied & sbit != 0 {
                         self.reshown[j] += 1;
@@ -537,7 +540,7 @@ impl UiParts {
                     t.orig = Some(cur);
                     let mut tiny = [0u8; 12];
                     for k in 0..3 {
-                        tiny[k * 4..k * 4 + 4].copy_from_slice(&TINY.to_le_bytes());
+                        tiny[k * 4..k * 4 + 4].copy_from_slice(&HIDDEN.to_le_bytes());
                     }
                     mem::write_bytes(g.h, sa, &tiny);
                     changed = true;
