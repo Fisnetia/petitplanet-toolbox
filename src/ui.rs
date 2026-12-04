@@ -1,0 +1,1042 @@
+// 窗口、托盘和面板绘制
+use crate::engine::{fps_text, Engine, Level, St, PRESETS};
+use crate::gdip::{Align, Font, Gfx};
+use crate::util::{copy_wstr, w};
+use std::ffi::c_void;
+use std::mem::{size_of, zeroed};
+use std::ptr::{null, null_mut};
+use std::time::Instant;
+use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
+    EndPaint, GdiFlush, GetDC, InvalidateRect, ReleaseDC, SelectObject, BITMAPINFO, DIB_RGB_COLORS, HDC,
+    PAINTSTRUCT, SRCCOPY,
+};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::ProcessStatus::EmptyWorkingSet;
+use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
+use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, GetSystemMetricsForDpi};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows_sys::Win32::UI::Shell::{
+    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO,
+    NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_BALLOONUSERCLICK, NIN_SELECT, NOTIFYICONDATAW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+pub fn class_name() -> String {
+    format!("PetitPlanetFpsUnlockWnd{}", crate::util::dev_suffix())
+}
+pub const WM_TRAY: u32 = WM_APP + 1;
+pub const WM_SHOW_PANEL: u32 = WM_APP + 2;
+const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
+const WM_MOUSELEAVE_: u32 = 0x02A3;
+const WM_DPICHANGED_: u32 = 0x02E0;
+const WM_DWMCOLORCHANGED: u32 = 0x0320;
+const TIMER_ID: usize = 1;
+const LOGICAL_W: f32 = 380.0;
+const LOGICAL_H: f32 = 512.0;
+const STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+
+#[derive(Clone, Copy)]
+pub struct Theme {
+    dark: bool,
+    bg: u32,
+    card: u32,
+    card_hover: u32,
+    border: u32,
+    text: u32,
+    sub: u32,
+    accent: u32,
+    on_accent: u32,
+    seg_bg: u32,
+    hover: u32,
+    btn: u32,
+    btn_hover: u32,
+    btn_border: u32,
+    green: u32,
+    amber: u32,
+    red: u32,
+    blue: u32,
+    gray: u32,
+}
+
+fn argb(a: u8, r: u8, g: u8, b: u8) -> u32 {
+    (a as u32) << 24 | (r as u32) << 16 | (g as u32) << 8 | b as u32
+}
+fn with_alpha(c: u32, a: u32) -> u32 {
+    (c & 0x00FF_FFFF) | (a << 24)
+}
+fn colorref(c: u32) -> u32 {
+    let (r, g, b) = ((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF);
+    r | (g << 8) | (b << 16)
+}
+
+fn reg_dword(sub: &str, name: &str) -> Option<u32> {
+    unsafe {
+        let (s, n) = (w(sub), w(name));
+        let mut v: u32 = 0;
+        let mut sz: u32 = 4;
+        let r = RegGetValueW(
+            HKEY_CURRENT_USER,
+            s.as_ptr(),
+            n.as_ptr(),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            &mut v as *mut u32 as *mut c_void,
+            &mut sz,
+        );
+        if r == 0 {
+            Some(v)
+        } else {
+            None
+        }
+    }
+}
+
+fn reg_binary(sub: &str, name: &str) -> Option<Vec<u8>> {
+    unsafe {
+        let (s, n) = (w(sub), w(name));
+        let mut buf = [0u8; 64];
+        let mut sz: u32 = buf.len() as u32;
+        let r = RegGetValueW(
+            HKEY_CURRENT_USER,
+            s.as_ptr(),
+            n.as_ptr(),
+            RRF_RT_REG_BINARY,
+            null_mut(),
+            buf.as_mut_ptr() as *mut c_void,
+            &mut sz,
+        );
+        if r == 0 {
+            Some(buf[..sz as usize].to_vec())
+        } else {
+            None
+        }
+    }
+}
+
+fn system_dark() -> bool {
+    reg_dword("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "AppsUseLightTheme")
+        .map(|v| v == 0)
+        .unwrap_or(false)
+}
+
+fn make_theme(dark: bool) -> Theme {
+    // 与 Windows 11 一致：深色模式用浅一档，浅色模式用深一档
+    let accent = reg_binary("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent", "AccentPalette")
+        .filter(|b| b.len() >= 32)
+        .map(|b| {
+            let i = (if dark { 1 } else { 4 }) * 4;
+            argb(0xFF, b[i], b[i + 1], b[i + 2])
+        })
+        .unwrap_or(if dark { 0xFF60CDFF } else { 0xFF005FB8 });
+    if dark {
+        Theme {
+            dark,
+            bg: 0xFF202020,
+            card: 0xFF2B2B2B,
+            card_hover: 0xFF323232,
+            border: 0xFF383838,
+            text: 0xFFFFFFFF,
+            sub: 0xFFABABAB,
+            accent,
+            on_accent: 0xFF000000,
+            seg_bg: 0xFF1F1F1F,
+            hover: 0xFF3A3A3A,
+            btn: 0xFF2D2D2D,
+            btn_hover: 0xFF383838,
+            btn_border: 0xFF434343,
+            green: 0xFF6CCB5F,
+            amber: 0xFFFCE100,
+            red: 0xFFFF99A4,
+            blue: 0xFF60CDFF,
+            gray: 0xFF9D9D9D,
+        }
+    } else {
+        Theme {
+            dark,
+            bg: 0xFFF3F3F3,
+            card: 0xFFFFFFFF,
+            card_hover: 0xFFFAFAFA,
+            border: 0xFFE5E5E5,
+            text: 0xFF1B1B1B,
+            sub: 0xFF616161,
+            accent,
+            on_accent: 0xFFFFFFFF,
+            seg_bg: 0xFFF3F3F3,
+            hover: 0xFFEAEAEA,
+            btn: 0xFFFBFBFB,
+            btn_hover: 0xFFF5F5F5,
+            btn_border: 0xFFD6D6D6,
+            green: 0xFF0F7B0F,
+            amber: 0xFF9D5D00,
+            red: 0xFFC42B1C,
+            blue: 0xFF005FB8,
+            gray: 0xFF6E6E6E,
+        }
+    }
+}
+
+/// 托盘菜单跟随深色模式（uxtheme 未公开接口）
+unsafe fn set_menu_theme(dark: bool) {
+    let lib = LoadLibraryW(w("uxtheme.dll").as_ptr());
+    if lib.is_null() {
+        return;
+    }
+    if let Some(f) = GetProcAddress(lib, 135usize as *const u8) {
+        let set: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(f);
+        set(if dark { 2 } else { 3 });
+    }
+    if let Some(f) = GetProcAddress(lib, 136usize as *const u8) {
+        let flush: unsafe extern "system" fn() = std::mem::transmute(f);
+        flush();
+    }
+}
+
+struct Fonts {
+    title: Font,
+    body: Font,
+    small: Font,
+    foot: Font,
+    num: Font,
+    num_cjk: Font,
+    unit: Font,
+    seg: Font,
+    mono: Font,
+    val: Font,
+    btn: Font,
+}
+
+impl Fonts {
+    fn new(s: f32) -> Fonts {
+        let ui = ["Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI"];
+        Fonts {
+            // ClearType 字形偏大，正文使用 9pt
+            title: Font::new(&ui, 14.0 * s, true),
+            body: Font::new(&ui, 12.0 * s, false),
+            small: Font::new(&ui, 11.0 * s, false),
+            foot: Font::new(&ui, 11.0 * s, false),
+            num: Font::new(&["Segoe UI Variable Display", "Segoe UI"], 34.0 * s, true),
+            num_cjk: Font::new(&ui, 26.0 * s, true),
+            unit: Font::new(&["Segoe UI Variable Text", "Segoe UI"], 12.0 * s, false),
+            seg: Font::new(&ui, 12.0 * s, false),
+            mono: Font::new(&["Cascadia Mono", "Consolas"], 11.0 * s, false),
+            val: Font::new(&ui, 12.0 * s, false),
+            btn: Font::new(&ui, 12.0 * s, false),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Hit {
+    Seg(usize),
+    Keep,
+    Rescan,
+    Log,
+    Exit,
+}
+
+pub struct App {
+    hwnd: HWND,
+    hinst: HINSTANCE,
+    eng: Engine,
+    theme: Theme,
+    dpi: u32,
+    fonts: Fonts,
+    hits: Vec<(Hit, [f32; 4])>,
+    hover: Option<Hit>,
+    tracking: bool,
+    big_icon: HICON,
+    tray_icon: HICON,
+    game_icon: HICON,
+    game_icon_for: String,
+    tip: String,
+    visible: bool,
+    exiting: bool,
+    hide_hint_shown: bool,
+    wm_taskbar: u32,
+    flash: Option<(String, Instant)>,
+    last_view: String,
+    prof: Prof,
+}
+
+/// 调试：重绘统计
+#[derive(Default)]
+struct Prof {
+    ticks: u32,
+    tick_us: u128,
+    paints: u32,
+    paint_us: u128,
+}
+
+static mut APP: *mut App = null_mut();
+
+fn app() -> Option<&'static mut App> {
+    unsafe {
+        let p = APP;
+        if p.is_null() {
+            None
+        } else {
+            Some(&mut *p)
+        }
+    }
+}
+
+fn xy(lp: LPARAM) -> (f32, f32) {
+    ((lp & 0xFFFF) as u16 as i16 as f32, ((lp >> 16) & 0xFFFF) as u16 as i16 as f32)
+}
+
+impl App {
+    fn make(hwnd: HWND, hinst: HINSTANCE, eng: Engine, theme: Theme, dpi: u32) -> App {
+        App {
+            hwnd,
+            hinst,
+            eng,
+            theme,
+            dpi,
+            fonts: Fonts::new(dpi as f32 / 96.0),
+            hits: Vec::new(),
+            hover: None,
+            tracking: false,
+            big_icon: null_mut(),
+            tray_icon: null_mut(),
+            game_icon: null_mut(),
+            game_icon_for: String::new(),
+            tip: String::new(),
+            visible: false,
+            exiting: false,
+            hide_hint_shown: false,
+            wm_taskbar: 0,
+            flash: None,
+            last_view: String::new(),
+            prof: Prof::default(),
+        }
+    }
+
+    /// 面板内容的指纹，未变化时跳过重绘
+    fn view_key(&self) -> String {
+        let e = &self.eng;
+        let flash = matches!(&self.flash, Some((_, at)) if at.elapsed().as_secs() < 5);
+        format!(
+            "{:?}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            e.state, e.status, e.live, e.rewrites, e.hint, e.cfg.fps, e.keep, e.pid, e.adapted, e.trusted,
+            e.game_value, e.cfg.offset, flash, self.game_icon.is_null()
+        )
+    }
+
+    /// 面板收起后释放工作集
+    fn trim_memory(&self) {
+        unsafe {
+            EmptyWorkingSet(GetCurrentProcess());
+        }
+    }
+
+    fn scale(&self) -> f32 {
+        self.dpi as f32 / 96.0
+    }
+
+    fn icon_px(&self) -> i32 {
+        (40.0 * self.scale()).round() as i32
+    }
+
+    unsafe fn load_icons(&mut self) {
+        for ic in [self.big_icon, self.tray_icon] {
+            if !ic.is_null() {
+                DestroyIcon(ic);
+            }
+        }
+        let px = self.icon_px();
+        let small = GetSystemMetricsForDpi(SM_CXSMICON, self.dpi);
+        self.big_icon = LoadImageW(self.hinst, 1usize as *const u16, IMAGE_ICON, px, px, 0) as HICON;
+        self.tray_icon = LoadImageW(self.hinst, 1usize as *const u16, IMAGE_ICON, small, small, 0) as HICON;
+    }
+
+    unsafe fn refresh_game_icon(&mut self) {
+        if self.eng.game_exe == self.game_icon_for {
+            return;
+        }
+        if !self.game_icon.is_null() {
+            DestroyIcon(self.game_icon);
+            self.game_icon = null_mut();
+        }
+        self.game_icon_for = self.eng.game_exe.clone();
+        if !self.game_icon_for.is_empty() {
+            let px = self.icon_px();
+            let path = w(&self.game_icon_for);
+            let mut ic: HICON = null_mut();
+            let mut id: u32 = 0;
+            PrivateExtractIconsW(path.as_ptr(), 0, px, px, &mut ic, &mut id, 1, 0);
+            self.game_icon = ic;
+            if !crate::util::mem_tag().is_empty() {
+                crate::util::Logger::new(&crate::util::exe_dir()).write("（取到游戏图标）");
+            }
+        }
+    }
+
+    unsafe fn apply_dwm(&self) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        let dark: i32 = self.theme.dark as i32;
+        DwmSetWindowAttribute(self.hwnd, 20, &dark as *const i32 as *const c_void, 4);
+        let cap = colorref(self.theme.bg);
+        DwmSetWindowAttribute(self.hwnd, 35, &cap as *const u32 as *const c_void, 4);
+        let txt = colorref(self.theme.text);
+        DwmSetWindowAttribute(self.hwnd, 36, &txt as *const u32 as *const c_void, 4);
+    }
+
+    fn invalidate(&self) {
+        if !self.hwnd.is_null() {
+            unsafe {
+                InvalidateRect(self.hwnd, null(), 0);
+            }
+        }
+    }
+
+    fn nid(&self) -> NOTIFYICONDATAW {
+        let mut n: NOTIFYICONDATAW = unsafe { zeroed() };
+        n.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        n.hWnd = self.hwnd;
+        n.uID = 1;
+        n
+    }
+
+    fn tip_text(&self) -> String {
+        format!("星布谷地帧率解锁 · {}", self.eng.status)
+    }
+
+    unsafe fn add_tray(&mut self) {
+        let mut n = self.nid();
+        n.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+        n.uCallbackMessage = WM_TRAY;
+        n.hIcon = self.tray_icon;
+        self.tip = self.tip_text();
+        copy_wstr(&mut n.szTip, &self.tip);
+        Shell_NotifyIconW(NIM_ADD, &n);
+        n.Anonymous.uVersion = 4;
+        Shell_NotifyIconW(NIM_SETVERSION, &n);
+    }
+
+    unsafe fn update_tray(&mut self) {
+        let mut n = self.nid();
+        n.uFlags = NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+        n.hIcon = self.tray_icon;
+        copy_wstr(&mut n.szTip, &self.tip);
+        Shell_NotifyIconW(NIM_MODIFY, &n);
+    }
+
+    unsafe fn balloon(&self, title: &str, msg: &str) {
+        let mut n = self.nid();
+        n.uFlags = NIF_INFO;
+        copy_wstr(&mut n.szInfoTitle, title);
+        copy_wstr(&mut n.szInfo, msg);
+        n.dwInfoFlags = NIIF_INFO;
+        Shell_NotifyIconW(NIM_MODIFY, &n);
+    }
+
+    unsafe fn tray_menu(&mut self) {
+        let m = CreatePopupMenu();
+        let add = |flags: u32, id: usize, text: &str| {
+            let t = w(text);
+            AppendMenuW(m, flags, id, t.as_ptr());
+        };
+        add(MF_STRING, 1001, "打开面板");
+        add(MF_STRING | if self.eng.keep { MF_CHECKED } else { MF_UNCHECKED }, 1002, "保持解锁");
+        add(MF_STRING, 1003, "重新查找帧率地址");
+        add(MF_STRING, 1004, "打开日志");
+        add(MF_SEPARATOR, 0, "");
+        add(MF_STRING, 1005, "退出");
+        let mut pt: POINT = zeroed();
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(self.hwnd);
+        TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_RIGHTALIGN, pt.x, pt.y, 0, self.hwnd, null());
+        PostMessageW(self.hwnd, WM_NULL, 0, 0);
+        DestroyMenu(m);
+    }
+
+    unsafe fn place(&self) {
+        let s = self.scale();
+        let mut r = RECT {
+            left: 0,
+            top: 0,
+            right: (LOGICAL_W * s).round() as i32,
+            bottom: (LOGICAL_H * s).round() as i32,
+        };
+        AdjustWindowRectExForDpi(&mut r, STYLE, 0, 0, self.dpi);
+        let (ww, wh) = (r.right - r.left, r.bottom - r.top);
+        let mut wa: RECT = zeroed();
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut RECT as *mut c_void, 0);
+        let m = (12.0 * s) as i32;
+        SetWindowPos(self.hwnd, null_mut(), wa.right - ww - m, wa.bottom - wh - m, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+
+    unsafe fn show_panel(&mut self) {
+        self.place();
+        ShowWindow(self.hwnd, SW_SHOWNORMAL);
+        SetForegroundWindow(self.hwnd);
+        self.visible = true;
+        self.invalidate();
+    }
+
+    unsafe fn hide_panel(&mut self) {
+        ShowWindow(self.hwnd, SW_HIDE);
+        self.visible = false;
+        if !self.hide_hint_shown {
+            self.hide_hint_shown = true;
+            self.balloon("仍在托盘运行", "单击右下角托盘图标可以重新打开面板。");
+        }
+        self.trim_memory();
+    }
+
+    unsafe fn open_log(&self) {
+        let args = format!("\"{}\"", self.eng.log_path());
+        ShellExecuteW(
+            self.hwnd,
+            w("open").as_ptr(),
+            w("notepad.exe").as_ptr(),
+            w(&args).as_ptr(),
+            null(),
+            SW_SHOWNORMAL,
+        );
+    }
+
+    unsafe fn exit(&mut self) {
+        if self.exiting {
+            return;
+        }
+        self.exiting = true;
+        KillTimer(self.hwnd, TIMER_ID);
+        self.eng.shutdown();
+        Shell_NotifyIconW(NIM_DELETE, &self.nid());
+        DestroyWindow(self.hwnd);
+    }
+
+    unsafe fn on_timer(&mut self) {
+        let t0 = Instant::now();
+        self.on_timer_inner();
+        self.prof.ticks += 1;
+        self.prof.tick_us += t0.elapsed().as_micros();
+        if self.prof.ticks % 20 == 0 && !crate::util::mem_tag().is_empty() {
+            crate::util::Logger::new(&crate::util::exe_dir()).write(&format!(
+                "（统计：{} 次计时器共 {} 微秒，重画 {} 次共 {} 微秒）",
+                self.prof.ticks, self.prof.tick_us, self.prof.paints, self.prof.paint_us
+            ));
+        }
+    }
+
+    unsafe fn on_timer_inner(&mut self) {
+        self.eng.tick();
+        for (t, m) in std::mem::take(&mut self.eng.notes) {
+            if self.visible {
+                self.flash = Some((format!("{} · {}", t, m), Instant::now()));
+            } else {
+                self.balloon(&t, &m);
+            }
+        }
+        if self.eng.exit_requested {
+            self.exit();
+            return;
+        }
+        self.refresh_game_icon();
+        let tip = self.tip_text();
+        if tip != self.tip {
+            self.tip = tip;
+            self.update_tray();
+        }
+        if self.visible {
+            let key = self.view_key();
+            if key != self.last_view {
+                self.last_view = key;
+                self.invalidate();
+            }
+        }
+    }
+
+    unsafe fn click(&mut self, h: Hit) {
+        match h {
+            Hit::Seg(i) => self.eng.set_fps(PRESETS[i]),
+            Hit::Keep => {
+                let k = !self.eng.keep;
+                self.eng.set_keep(k);
+            }
+            Hit::Rescan => self.eng.rescan_manual(),
+            Hit::Log => self.open_log(),
+            Hit::Exit => {
+                self.exit();
+                return;
+            }
+        }
+        self.on_timer();
+    }
+
+    fn hit_at(&self, x: f32, y: f32) -> Option<Hit> {
+        self.hits
+            .iter()
+            .find(|(_, r)| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3])
+            .map(|(h, _)| *h)
+    }
+
+    unsafe fn handle(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        match msg {
+            WM_TIMER => {
+                self.on_timer();
+                Some(0)
+            }
+            WM_PAINT => {
+                self.paint();
+                Some(0)
+            }
+            WM_ERASEBKGND => Some(1),
+            WM_MOUSEMOVE => {
+                if !self.tracking {
+                    let mut t = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: self.hwnd,
+                        dwHoverTime: 0,
+                    };
+                    TrackMouseEvent(&mut t);
+                    self.tracking = true;
+                }
+                let (x, y) = xy(lp);
+                let h = self.hit_at(x, y);
+                if h != self.hover {
+                    self.hover = h;
+                    self.invalidate();
+                }
+                Some(0)
+            }
+            WM_MOUSELEAVE_ => {
+                self.tracking = false;
+                if self.hover.is_some() {
+                    self.hover = None;
+                    self.invalidate();
+                }
+                Some(0)
+            }
+            WM_SETCURSOR => {
+                if (lp & 0xFFFF) as u32 == HTCLIENT && self.hover.is_some() {
+                    SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+                    return Some(1);
+                }
+                None
+            }
+            WM_LBUTTONUP => {
+                let (x, y) = xy(lp);
+                if let Some(h) = self.hit_at(x, y) {
+                    self.click(h);
+                }
+                Some(0)
+            }
+            WM_CLOSE => {
+                if self.exiting {
+                    None
+                } else {
+                    self.hide_panel();
+                    Some(0)
+                }
+            }
+            WM_DPICHANGED_ => {
+                self.dpi = (wp & 0xFFFF) as u32;
+                let r = &*(lp as *const RECT);
+                SetWindowPos(self.hwnd, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                self.fonts = Fonts::new(self.scale());
+                self.load_icons();
+                self.game_icon_for.clear();
+                self.refresh_game_icon();
+                self.invalidate();
+                Some(0)
+            }
+            WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOLORCHANGED => {
+                self.theme = make_theme(system_dark());
+                set_menu_theme(self.theme.dark);
+                self.apply_dwm();
+                self.invalidate();
+                None
+            }
+            WM_TRAY => {
+                match (lp & 0xFFFF) as u32 {
+                    NIN_SELECT | NIN_KEYSELECT => {
+                        if self.visible {
+                            self.hide_panel()
+                        } else {
+                            self.show_panel()
+                        }
+                    }
+                    WM_CONTEXTMENU => self.tray_menu(),
+                    NIN_BALLOONUSERCLICK => self.show_panel(),
+                    _ => {}
+                }
+                Some(0)
+            }
+            WM_SHOW_PANEL => {
+                self.show_panel();
+                Some(0)
+            }
+            WM_COMMAND => {
+                match (wp & 0xFFFF) as u32 {
+                    1001 => self.show_panel(),
+                    1002 => self.click(Hit::Keep),
+                    1003 => self.click(Hit::Rescan),
+                    1004 => self.open_log(),
+                    1005 => self.exit(),
+                    _ => {}
+                }
+                Some(0)
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                Some(0)
+            }
+            m if m != 0 && m == self.wm_taskbar => {
+                self.add_tray();
+                Some(0)
+            }
+            _ => None,
+        }
+    }
+
+    unsafe fn paint(&mut self) {
+        let t0 = Instant::now();
+        self.paint_inner();
+        self.prof.paints += 1;
+        self.prof.paint_us += t0.elapsed().as_micros();
+    }
+
+    unsafe fn paint_inner(&mut self) {
+        let mut ps: PAINTSTRUCT = zeroed();
+        let hdc = BeginPaint(self.hwnd, &mut ps);
+        let mut rc: RECT = zeroed();
+        GetClientRect(self.hwnd, &mut rc);
+        let (cw, ch) = (rc.right, rc.bottom);
+        if cw > 0 && ch > 0 {
+            let mem = CreateCompatibleDC(hdc);
+            let bmp = CreateCompatibleBitmap(hdc, cw, ch);
+            let old = SelectObject(mem, bmp);
+            self.render(mem, cw);
+            BitBlt(hdc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old);
+            DeleteObject(bmp);
+            DeleteDC(mem);
+        }
+        EndPaint(self.hwnd, &ps);
+    }
+
+    unsafe fn render(&mut self, hdc: HDC, width: i32) {
+        {
+            let g = Gfx::new(hdc);
+            self.draw(&g, width as f32);
+        }
+        let s = self.scale();
+        let icon = if !self.game_icon.is_null() { self.game_icon } else { self.big_icon };
+        if !icon.is_null() {
+            let sz = self.icon_px();
+            DrawIconEx(hdc, (20.0 * s).round() as i32, (18.0 * s).round() as i32, icon, sz, sz, 0, null_mut(), DI_NORMAL);
+        }
+    }
+
+    fn draw(&mut self, g: &Gfx, wpx: f32) {
+        let s = self.scale();
+        let px = |v: f32| v * s;
+        let t = self.theme;
+        let f = &self.fonts;
+        let e = &self.eng;
+        let hover = self.hover;
+        let mut hits: Vec<(Hit, [f32; 4])> = Vec::new();
+
+        g.clear(t.bg);
+        let pad = px(20.0);
+        let cw = wpx - 2.0 * pad;
+
+        // 标题和状态
+        g.text("星布谷地 帧率解锁", &f.title, t.text, px(72.0), px(15.0), wpx - px(72.0) - pad, px(26.0), Align::Near);
+        let lc = match e.level {
+            Level::Ok => t.green,
+            Level::Busy => t.blue,
+            Level::Warn => t.amber,
+            Level::Error => t.red,
+            Level::Neutral => t.gray,
+        };
+        let tw = g.measure(&e.status, &f.small);
+        let (qx, qy, qh) = (px(72.0), px(43.0), px(22.0));
+        let qw = px(25.0) + tw;
+        g.fill_round(with_alpha(lc, if t.dark { 0x30 } else { 0x20 }), qx, qy, qw, qh, qh / 2.0);
+        g.fill_ellipse(lc, qx + px(9.0), qy + qh / 2.0 - px(3.5), px(7.0), px(7.0));
+        g.text(&e.status, &f.small, lc, qx + px(19.0), qy, tw + px(4.0), qh, Align::Near);
+
+        // 目标帧率
+        let (ay, ah) = (px(84.0), px(140.0));
+        card(g, &t, pad, ay, cw, ah, t.card, px(8.0));
+        g.text("目标帧率", &f.small, t.sub, pad + px(16.0), ay + px(10.0), px(150.0), px(22.0), Align::Near);
+        let live = match e.live {
+            Some(-1) => "不限".to_string(),
+            Some(v) => v.to_string(),
+            None => "—".to_string(),
+        };
+        g.text(&format!("引擎当前 {}", live), &f.small, t.sub, pad, ay + px(10.0), cw - px(16.0), px(22.0), Align::Far);
+        if e.cfg.fps < 0 {
+            g.text("不限帧", &f.num_cjk, t.text, pad + px(14.0), ay + px(30.0), cw - px(28.0), px(54.0), Align::Near);
+        } else {
+            let ns = e.cfg.fps.to_string();
+            g.text(&ns, &f.num, t.text, pad + px(12.0), ay + px(28.0), px(160.0), px(56.0), Align::Near);
+            let nw = g.measure(&ns, &f.num);
+            g.text("FPS", &f.unit, t.sub, pad + px(12.0) + nw + px(6.0), ay + px(48.0), px(60.0), px(30.0), Align::Near);
+        }
+        let (sx, sy, sw, sh) = (pad + px(16.0), ay + px(92.0), cw - px(32.0), px(34.0));
+        g.fill_round(t.seg_bg, sx, sy, sw, sh, px(8.0));
+        let segw = (sw - px(6.0)) / PRESETS.len() as f32;
+        for (i, &p) in PRESETS.iter().enumerate() {
+            let r = [sx + px(3.0) + segw * i as f32, sy + px(3.0), segw, sh - px(6.0)];
+            let sel = e.cfg.fps == p;
+            if sel {
+                g.fill_round(t.accent, r[0], r[1], r[2], r[3], px(6.0));
+            } else if hover == Some(Hit::Seg(i)) {
+                g.fill_round(t.hover, r[0], r[1], r[2], r[3], px(6.0));
+            }
+            let label = if p < 0 { "不限".to_string() } else { p.to_string() };
+            g.text(&label, &f.seg, if sel { t.on_accent } else { t.text }, r[0], r[1], r[2], r[3], Align::Center);
+            hits.push((Hit::Seg(i), r));
+        }
+
+        // 开关或查找提示
+        let (by, bh) = (px(236.0), px(68.0));
+        let rescan = e.state == St::Rescan;
+        let hk = !rescan && hover == Some(Hit::Keep);
+        card(g, &t, pad, by, cw, bh, if hk { t.card_hover } else { t.card }, px(8.0));
+        if rescan {
+            g.text("正在查找帧率地址", &f.body, t.amber, pad + px(16.0), by + px(10.0), cw - px(32.0), px(24.0), Align::Near);
+            g.text(&e.hint, &f.small, t.sub, pad + px(16.0), by + px(34.0), cw - px(32.0), px(22.0), Align::Near);
+        } else {
+            g.text("保持解锁", &f.body, t.text, pad + px(16.0), by + px(10.0), px(200.0), px(24.0), Align::Near);
+            let subt = if !e.keep {
+                format!("已暂停 · 游戏按自己的设置 {} 帧", e.game_value)
+            } else if e.state == St::Hold {
+                format!("游戏改回后自动恢复 · 已恢复 {} 次", e.rewrites)
+            } else {
+                "游戏开起来后自动解锁".to_string()
+            };
+            g.text(&subt, &f.small, t.sub, pad + px(16.0), by + px(34.0), cw - px(90.0), px(22.0), Align::Near);
+            let (kw, kh) = (px(40.0), px(20.0));
+            let (kx, ky) = (pad + cw - px(16.0) - kw, by + (bh - kh) / 2.0);
+            if e.keep {
+                g.fill_round(t.accent, kx, ky, kw, kh, kh / 2.0);
+                let d = kh - px(8.0);
+                g.fill_ellipse(t.on_accent, kx + kw - px(4.0) - d, ky + px(4.0), d, d);
+            } else {
+                g.stroke_round(t.sub, px(1.0), kx + 0.5, ky + 0.5, kw - 1.0, kh - 1.0, kh / 2.0);
+                let d = kh - px(10.0);
+                g.fill_ellipse(t.sub, kx + px(5.0), ky + px(5.0), d, d);
+            }
+            hits.push((Hit::Keep, [pad, by, cw, bh]));
+        }
+
+        // 详细信息
+        let (iy, ih) = (px(316.0), px(108.0));
+        card(g, &t, pad, iy, cw, ih, t.card, px(8.0));
+        let file = if e.pid == 0 {
+            "—"
+        } else if e.adapted {
+            "已自动适配新版本"
+        } else if e.trusted {
+            "与记录一致"
+        } else if matches!(e.state, St::WaitGame | St::WaitModule) {
+            "读取中"
+        } else {
+            "已变化"
+        };
+        let procs = if e.pid == 0 { "未运行".to_string() } else { format!("PetitPlanet · {}", e.pid) };
+        let rows: [(&str, String, &Font); 3] = [
+            ("帧率地址", format!("UnityPlayer.dll+0x{:X}", e.cfg.offset), &f.mono),
+            ("引擎文件", file.to_string(), &f.val),
+            ("游戏进程", procs, &f.val),
+        ];
+        for (i, (label, val, font)) in rows.iter().enumerate() {
+            let ry = iy + px(36.0) * i as f32;
+            if i > 0 {
+                g.line(t.border, px(1.0), pad + px(16.0), ry, pad + cw - px(16.0), ry);
+            }
+            g.text(label, &f.small, t.sub, pad + px(16.0), ry, px(100.0), px(36.0), Align::Near);
+            g.text(val, font, t.text, pad + px(100.0), ry, cw - px(116.0), px(36.0), Align::Far);
+        }
+
+        // 按钮
+        let (yb, hb) = (px(440.0), px(32.0));
+        let mut bx = pad;
+        for (hit, label) in [(Hit::Rescan, "重新查找地址"), (Hit::Log, "打开日志")] {
+            let bw = g.measure(label, &f.btn) + px(22.0);
+            button(g, &t, &f.btn, label, bx, yb, bw, hb, hover == Some(hit), px(5.0));
+            hits.push((hit, [bx, yb, bw, hb]));
+            bx += bw + px(8.0);
+        }
+        let ew = g.measure("退出", &f.btn) + px(28.0);
+        let ex = pad + cw - ew;
+        button(g, &t, &f.btn, "退出", ex, yb, ew, hb, hover == Some(Hit::Exit), px(5.0));
+        hits.push((Hit::Exit, [ex, yb, ew, hb]));
+
+        // 底部提示，临时消息显示 5 秒
+        let foot = match &self.flash {
+            Some((m, at)) if at.elapsed().as_secs() < 5 => m.clone(),
+            _ => {
+                if e.resident {
+                    "常驻模式 · 关闭窗口后在托盘继续运行".to_string()
+                } else {
+                    "关闭窗口后在托盘继续运行 · 关游戏后自动退出".to_string()
+                }
+            }
+        };
+        g.text(&foot, &f.foot, t.sub, pad, px(482.0), cw, px(20.0), Align::Center);
+
+        self.hits = hits;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn card(g: &Gfx, t: &Theme, x: f32, y: f32, w: f32, h: f32, fill: u32, r: f32) {
+    g.fill_round(fill, x, y, w, h, r);
+    g.stroke_round(t.border, 1.0, x + 0.5, y + 0.5, w - 1.0, h - 1.0, r);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn button(g: &Gfx, t: &Theme, f: &Font, label: &str, x: f32, y: f32, w: f32, h: f32, hover: bool, r: f32) {
+    g.fill_round(if hover { t.btn_hover } else { t.btn }, x, y, w, h, r);
+    g.stroke_round(t.btn_border, 1.0, x + 0.5, y + 0.5, w - 1.0, h - 1.0, r);
+    g.text(label, f, t.text, x, y, w, h, Align::Center);
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if let Some(a) = app() {
+        if a.hwnd == hwnd {
+            if let Some(r) = a.handle(msg, wp, lp) {
+                return r;
+            }
+        }
+    }
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+pub fn run(resident: bool) {
+    unsafe {
+        // 不加载输入法，减少内存占用
+        windows_sys::Win32::UI::Input::Ime::ImmDisableTextFrameService(u32::MAX);
+        windows_sys::Win32::UI::Input::Ime::ImmDisableIME(u32::MAX);
+        crate::gdip::startup();
+        let hinst = GetModuleHandleW(null());
+        let cls = w(&class_name());
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(wndproc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: LoadIconW(hinst, 1usize as *const u16),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: cls.as_ptr(),
+            hIconSm: null_mut(),
+        };
+        RegisterClassExW(&wc);
+        let title = w("星布谷地 帧率解锁");
+        let hwnd = CreateWindowExW(
+            0,
+            cls.as_ptr(),
+            title.as_ptr(),
+            STYLE,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            400,
+            540,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null(),
+        );
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        let theme = make_theme(system_dark());
+        set_menu_theme(theme.dark);
+        APP = Box::into_raw(Box::new(App::make(hwnd, hinst, Engine::new(resident), theme, dpi)));
+        let a = &mut *APP;
+        a.load_icons();
+        a.apply_dwm();
+        a.add_tray();
+        a.wm_taskbar = RegisterWindowMessageW(w("TaskbarCreated").as_ptr());
+        a.eng.log_start();
+        SetTimer(hwnd, TIMER_ID, 500, None);
+        a.show_panel();
+
+        let mut msg: MSG = zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        let p = APP;
+        APP = null_mut();
+        drop(Box::from_raw(p));
+    }
+}
+
+// 调试：将面板渲染为 BMP
+
+pub fn snapshot(args: &[String]) {
+    let out = args.first().cloned().unwrap_or_else(|| "snapshot.bmp".to_string());
+    let mode = args.get(1).map(|s| s.as_str()).unwrap_or("dark");
+    let kind = args.get(2).map(|s| s.as_str()).unwrap_or("hold");
+    let scale: f32 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1.25);
+    unsafe {
+        crate::gdip::startup();
+        let hinst = GetModuleHandleW(null());
+        let dpi = (96.0 * scale).round() as u32;
+        let mut a = App::make(null_mut(), hinst, Engine::demo(kind), make_theme(mode == "dark"), dpi);
+        a.load_icons();
+        if let Some(h) = args.get(4) {
+            a.hover = match h.as_str() {
+                "seg" => Some(Hit::Seg(1)),
+                "keep" => Some(Hit::Keep),
+                "btn" => Some(Hit::Log),
+                _ => None,
+            };
+        }
+        let (wd, ht) = ((LOGICAL_W * scale).round() as i32, (LOGICAL_H * scale).round() as i32);
+        let screen = GetDC(null_mut());
+        let mem = CreateCompatibleDC(screen);
+        let mut bmi: BITMAPINFO = zeroed();
+        bmi.bmiHeader.biSize = 40;
+        bmi.bmiHeader.biWidth = wd;
+        bmi.bmiHeader.biHeight = -ht;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        let mut bits: *mut c_void = null_mut();
+        let dib = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        let old = SelectObject(mem, dib);
+        a.render(mem, wd);
+        GdiFlush();
+        let data = std::slice::from_raw_parts(bits as *const u8, (wd * ht * 4) as usize);
+        let mut f = Vec::with_capacity(54 + data.len());
+        f.extend_from_slice(b"BM");
+        f.extend_from_slice(&((54 + data.len()) as u32).to_le_bytes());
+        f.extend_from_slice(&0u32.to_le_bytes());
+        f.extend_from_slice(&54u32.to_le_bytes());
+        f.extend_from_slice(&40u32.to_le_bytes());
+        f.extend_from_slice(&wd.to_le_bytes());
+        f.extend_from_slice(&(-ht).to_le_bytes());
+        f.extend_from_slice(&1u16.to_le_bytes());
+        f.extend_from_slice(&32u16.to_le_bytes());
+        f.extend_from_slice(&0u32.to_le_bytes());
+        f.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        f.extend_from_slice(&[0u8; 16]);
+        f.extend_from_slice(data);
+        let _ = std::fs::write(&out, f);
+        SelectObject(mem, old);
+        DeleteObject(dib);
+        DeleteDC(mem);
+        ReleaseDC(null_mut(), screen);
+        let _ = fps_text(0);
+        // 调试：PPF_HOLD 秒后退出，便于测量内存
+        if let Some(secs) = std::env::var("PPF_HOLD").ok().and_then(|v| v.parse::<u64>().ok()) {
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+        }
+    }
+}

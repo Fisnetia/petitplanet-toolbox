@@ -1,0 +1,90 @@
+// 星布谷地帧率解锁
+#![windows_subsystem = "windows"]
+
+mod engine;
+mod gdip;
+mod mem;
+mod ui;
+mod util;
+
+use std::ptr::{null, null_mut};
+use util::w;
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, MessageBoxW, PostMessageW, MB_ICONINFORMATION, MB_OK, SW_SHOWNORMAL,
+};
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // 调试：渲染面板截图
+    if args.first().map(|a| a == "--snapshot").unwrap_or(false) {
+        ui::snapshot(&args[1..]);
+        return;
+    }
+    // 调试：测量基础内存
+    if args.first().map(|a| a == "--idle").unwrap_or(false) {
+        let dll = r"E:\Program Files\miHoYo Launcher\games\PetitPlanet Game\UnityPlayer.dll";
+        match args.get(1).map(|s| s.as_str()) {
+            Some("gdip") => gdip::startup(),
+            Some("hash") => {
+                let _ = util::sha256_file(dll);
+            }
+            Some("cands") => {
+                let _ = mem::find_candidates(dll);
+            }
+            Some("icon") => unsafe {
+                let p = w(r"E:\Program Files\miHoYo Launcher\games\PetitPlanet Game\PetitPlanet.exe");
+                let mut ic = null_mut();
+                let mut id = 0u32;
+                windows_sys::Win32::UI::WindowsAndMessaging::PrivateExtractIconsW(p.as_ptr(), 0, 50, 50, &mut ic, &mut id, 1, 0);
+            },
+            _ => {}
+        }
+        std::thread::sleep(std::time::Duration::from_secs(8));
+        return;
+    }
+    let resident = args.iter().any(|a| a.eq_ignore_ascii_case("--resident"));
+
+    unsafe {
+        // 读写游戏内存需要管理员权限
+        let no_elevate = args.iter().any(|a| a == "--no-elevate"); // 调试：跳过提权
+        if IsUserAnAdmin() == 0 && !no_elevate {
+            let exe = std::env::current_exe()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let params = if resident { "--resident" } else { "" };
+            ShellExecuteW(
+                null_mut(),
+                w("runas").as_ptr(),
+                w(&exe).as_ptr(),
+                w(params).as_ptr(),
+                null(),
+                SW_SHOWNORMAL,
+            );
+            return;
+        }
+
+        // 单实例，重复启动时显示已有面板
+        let mutex = CreateMutexW(null(), 1, w(&format!("Global\\PetitPlanetFpsUnlock{}", util::dev_suffix())).as_ptr());
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let h = FindWindowW(w(&ui::class_name()).as_ptr(), null());
+            if !h.is_null() {
+                PostMessageW(h, ui::WM_SHOW_PANEL, 0, 0);
+            } else {
+                MessageBoxW(
+                    null_mut(),
+                    w("已经有一个帧率解锁程序在运行（可能是旧的 PowerShell 版）。\n请先在托盘里退出它，再打开这个。").as_ptr(),
+                    w("星布谷地帧率解锁").as_ptr(),
+                    MB_OK | MB_ICONINFORMATION,
+                );
+            }
+            CloseHandle(mutex);
+            return;
+        }
+
+        ui::run(resident);
+        CloseHandle(mutex);
+    }
+}
