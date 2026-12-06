@@ -587,7 +587,7 @@ impl UiParts {
         if let Some(g) = g {
             if on && matches!(self.st, PSt::Idle | PSt::NotFound) {
                 self.search(&g);
-                ev.push(Ev::Flash("正在查找这几块界面，找到后自动隐藏".to_string()));
+                ev.push(Ev::Flash("正在查找界面元素，完成后自动隐藏".to_string()));
             }
         }
         ev

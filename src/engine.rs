@@ -130,7 +130,6 @@ pub struct Engine {
     base: u64,
     size: u64,
     addr: u64,
-    pub game_exe: String,
     hash: String,
     pub trusted: bool,
     pub adapted: bool,
@@ -164,7 +163,6 @@ impl Engine {
             base: 0,
             size: 0,
             addr: 0,
-            game_exe: String::new(),
             hash: String::new(),
             trusted: false,
             adapted: false,
@@ -213,7 +211,7 @@ impl Engine {
             "rescan" => {
                 e.state = St::Rescan;
                 e.live = Some(60);
-                e.hint = "在设置里把帧率 30/60 来回切 3 次 · 已识别 1 次".to_string();
+                e.hint = "在游戏设置中来回切换 30/60 帧 3 次 · 已识别 1 次".to_string();
                 e.set("正在查找帧率地址", Level::Warn);
             }
             "wait" => {
@@ -313,11 +311,10 @@ impl Engine {
                 if self.h.is_null() {
                     let err = unsafe { GetLastError() };
                     self.log(&format!("打不开游戏进程（错误 {}），没有做任何修改。", err));
-                    self.set("打不开游戏进程", Level::Error);
+                    self.set("无法打开游戏进程", Level::Error);
                     self.state = St::Idle;
                     return;
                 }
-                self.game_exe = mem::image_path(self.h);
                 self.log(&format!("发现游戏（pid {}）。", pid));
                 self.set("游戏加载中", Level::Busy);
                 self.state = St::WaitModule;
@@ -349,7 +346,7 @@ impl Engine {
                         list.len(),
                         list.join(", ")
                     ));
-                    self.set("游戏更新过，正在自动适配", Level::Busy);
+                    self.set("游戏已更新，正在适配", Level::Busy);
                 }
                 self.state = St::WaitValue;
             }
@@ -466,14 +463,14 @@ impl Engine {
                     let v = mem::read_i32(self.h, a).unwrap_or(60);
                     return self.enter_hold(v);
                 }
-                self.hint = format!("在设置里把帧率 30/60 来回切 3 次 · 已识别 {} 次", maxf);
+                self.hint = format!("在游戏设置中来回切换 30/60 帧 3 次 · 已识别 {} 次", maxf);
                 if self.rescan_since.elapsed() > Duration::from_secs(300) {
                     self.log(&format!(
                         "5 分钟内没找到唯一的帧率地址（符合条件的有 {} 个），没有做任何修改。",
                         found.len()
                     ));
-                    self.set("没找到帧率地址，未修改", Level::Error);
-                    self.note("没找到帧率地址", "没有做任何修改。可以在面板里点「重新查找地址」再试一次。");
+                    self.set("未找到帧率地址", Level::Error);
+                    self.note("未找到帧率地址", "帧率未修改，请在面板中重新查找地址。");
                     self.tracker = None;
                     self.hint.clear();
                     self.state = St::Idle;
@@ -508,7 +505,7 @@ impl Engine {
                 self.cfg.offset
             ));
             let title = format!("已开启 {}", fps_text(self.cfg.fps));
-            self.note(&title, "关游戏后自动退出；单击托盘图标打开面板。");
+            self.note(&title, "单击托盘图标打开面板。");
         } else {
             self.state = St::Paused;
             self.set("已暂停", Level::Neutral);
@@ -529,9 +526,9 @@ impl Engine {
         self.rescan_since = Instant::now();
         self.unique = 0;
         self.state = St::Rescan;
-        self.hint = "在设置里把帧率 30/60 来回切 3 次 · 已识别 0 次".to_string();
+        self.hint = "在游戏设置中来回切换 30/60 帧 3 次 · 已识别 0 次".to_string();
         self.set("正在查找帧率地址", Level::Warn);
-        self.note("需要重新找帧率地址", "请在游戏设置里把帧率在 30 和 60 之间来回切 3 次，每次停 2 秒左右。");
+        self.note("需要重新查找帧率地址", "请在游戏设置中将帧率在 30 和 60 之间来回切换 3 次，每次间隔 2 秒。");
     }
 
     pub fn rescan_manual(&mut self) {
@@ -539,7 +536,7 @@ impl Engine {
             return;
         }
         if self.h.is_null() || self.base == 0 || self.exited() {
-            self.note("游戏还没加载好", "等游戏开起来、显示「已开启」后再试。");
+            self.note("无法查找帧率地址", "游戏未运行或未加载完成。");
             return;
         }
         self.start_rescan("手动");
@@ -586,7 +583,6 @@ impl Engine {
         self.adapted = false;
         self.trusted = false;
         self.live = None;
-        self.game_exe.clear();
     }
 
     fn on_exited(&mut self) {

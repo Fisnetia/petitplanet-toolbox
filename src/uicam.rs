@@ -329,7 +329,7 @@ impl UiCam {
                             ev.push(Ev::Log("没找到界面摄像机 UICamera。".to_string()));
                             if self.want_hidden {
                                 self.want_hidden = false;
-                                ev.push(Ev::Flash("没找到界面摄像机 · 进入游戏后再试".to_string()));
+                                ev.push(Ev::Flash("未找到界面摄像机，请进入游戏后重试".to_string()));
                             }
                         }
                     }
@@ -374,7 +374,7 @@ impl UiCam {
         let g = match g {
             Some(g) => g,
             None => {
-                ev.push(Ev::Flash("游戏没在运行".to_string()));
+                ev.push(Ev::Flash("游戏未运行".to_string()));
                 return ev;
             }
         };
@@ -390,13 +390,13 @@ impl UiCam {
             CamSt::Searching => {
                 self.want_hidden = !self.want_hidden;
                 if self.want_hidden {
-                    ev.push(Ev::Flash("正在查找界面摄像机，找到后自动隐藏".to_string()));
+                    ev.push(Ev::Flash("正在查找界面摄像机，完成后自动隐藏".to_string()));
                 }
             }
             _ => {
                 self.want_hidden = true;
                 self.search(&g);
-                ev.push(Ev::Flash("正在查找界面摄像机（十几秒），找到后自动隐藏".to_string()));
+                ev.push(Ev::Flash("正在查找界面摄像机，完成后自动隐藏".to_string()));
             }
         }
         ev
@@ -405,7 +405,7 @@ impl UiCam {
     pub fn rescan(&mut self, g: Option<GameRef>) -> Vec<Ev> {
         let mut ev = Vec::new();
         match g {
-            None => ev.push(Ev::Flash("游戏没在运行".to_string())),
+            None => ev.push(Ev::Flash("游戏未运行".to_string())),
             Some(g) => {
                 if g.pid != self.pid {
                     self.reset(g.pid);

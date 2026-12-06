@@ -271,8 +271,6 @@ pub struct App {
     tracking: bool,
     big_icon: HICON,
     tray_icon: HICON,
-    game_icon: HICON,
-    game_icon_for: String,
     tip: String,
     visible: bool,
     exiting: bool,
@@ -333,8 +331,6 @@ impl App {
             tracking: false,
             big_icon: null_mut(),
             tray_icon: null_mut(),
-            game_icon: null_mut(),
-            game_icon_for: String::new(),
             tip: String::new(),
             visible: false,
             exiting: false,
@@ -361,9 +357,9 @@ impl App {
         let flash = matches!(&self.flash, Some((_, at)) if at.elapsed().as_secs() < 5);
         let c = &self.cam;
         format!(
-            "{:?}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{:?}|{}|{}|{}|{:?}|{}|{:?}",
+            "{:?}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{:?}|{}|{}|{}|{:?}|{}|{:?}",
             e.state, e.status, e.live, e.rewrites, e.hint, e.cfg.fps, e.keep, e.pid, e.adapted, e.trusted,
-            e.game_value, e.cfg.offset, flash, self.game_icon.is_null(), self.tab, c.st, c.hidden, c.want_hidden,
+            e.game_value, e.cfg.offset, flash, self.tab, c.st, c.hidden, c.want_hidden,
             c.resets, self.parts.st, self.parts.want, self.parts.applied, self.parts.found, self.fc.st, self.fc.on, self.fc.live
         )
     }
@@ -393,28 +389,6 @@ impl App {
         let small = GetSystemMetricsForDpi(SM_CXSMICON, self.dpi);
         self.big_icon = LoadImageW(self.hinst, 1usize as *const u16, IMAGE_ICON, px, px, 0) as HICON;
         self.tray_icon = LoadImageW(self.hinst, 1usize as *const u16, IMAGE_ICON, small, small, 0) as HICON;
-    }
-
-    unsafe fn refresh_game_icon(&mut self) {
-        if self.eng.game_exe == self.game_icon_for {
-            return;
-        }
-        if !self.game_icon.is_null() {
-            DestroyIcon(self.game_icon);
-            self.game_icon = null_mut();
-        }
-        self.game_icon_for = self.eng.game_exe.clone();
-        if !self.game_icon_for.is_empty() {
-            let px = self.icon_px();
-            let path = w(&self.game_icon_for);
-            let mut ic: HICON = null_mut();
-            let mut id: u32 = 0;
-            PrivateExtractIconsW(path.as_ptr(), 0, px, px, &mut ic, &mut id, 1, 0);
-            self.game_icon = ic;
-            if !crate::util::mem_tag().is_empty() {
-                crate::util::Logger::new(&crate::util::exe_dir()).write("（取到游戏图标）");
-            }
-        }
     }
 
     unsafe fn apply_dwm(&self) {
@@ -486,9 +460,9 @@ impl App {
             AppendMenuW(m, flags, id, t.as_ptr());
         };
         add(MF_STRING, 1001, "打开面板");
-        add(MF_STRING | if self.eng.keep { MF_CHECKED } else { MF_UNCHECKED }, 1002, "保持解锁");
+        add(MF_STRING | if self.eng.keep { MF_CHECKED } else { MF_UNCHECKED }, 1002, "帧率解锁");
         add(MF_STRING, 1003, "重新查找帧率地址");
-        add(MF_STRING | if self.cam.hidden { MF_CHECKED } else { MF_UNCHECKED }, 1006, "隐藏游戏界面\tF10");
+        add(MF_STRING | if self.cam.hidden { MF_CHECKED } else { MF_UNCHECKED }, 1006, "隐藏全部界面\tF10");
         add(MF_STRING | if self.fc.on { MF_CHECKED } else { MF_UNCHECKED }, 1007, "自由视角\tF9");
         add(MF_STRING, 1004, "打开日志");
         add(MF_SEPARATOR, 0, "");
@@ -530,7 +504,7 @@ impl App {
         self.visible = false;
         if !self.hide_hint_shown {
             self.hide_hint_shown = true;
-            self.balloon("仍在托盘运行", "单击右下角托盘图标可以重新打开面板。");
+            self.balloon("已最小化到托盘", "单击托盘图标打开面板。");
         }
         self.trim_memory();
     }
@@ -609,7 +583,6 @@ impl App {
         let ev = self.parts.tick(g, go_vt, self.eng.game_loaded());
         self.handle_events(ev, false);
         self.update_hotkey();
-        self.refresh_game_icon();
         let tip = self.tip_text();
         if tip != self.tip {
             self.tip = tip;
@@ -636,7 +609,7 @@ impl App {
                     if self.visible {
                         self.flash = Some((m, Instant::now()));
                     } else if !from_hotkey {
-                        self.balloon("隐藏游戏界面", &m);
+                        self.balloon("星布谷地工具箱", &m);
                     }
                 }
             }
@@ -836,8 +809,6 @@ impl App {
                 SetWindowPos(self.hwnd, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
                 self.fonts = Fonts::new(self.scale());
                 self.load_icons();
-                self.game_icon_for.clear();
-                self.refresh_game_icon();
                 self.invalidate();
                 Some(0)
             }
@@ -924,10 +895,9 @@ impl App {
             self.draw(&g, width as f32);
         }
         let s = self.scale();
-        let icon = if !self.game_icon.is_null() { self.game_icon } else { self.big_icon };
-        if !icon.is_null() {
+        if !self.big_icon.is_null() {
             let sz = self.icon_px();
-            DrawIconEx(hdc, (20.0 * s).round() as i32, (18.0 * s).round() as i32, icon, sz, sz, 0, null_mut(), DI_NORMAL);
+            DrawIconEx(hdc, (20.0 * s).round() as i32, (18.0 * s).round() as i32, self.big_icon, sz, sz, 0, null_mut(), DI_NORMAL);
         }
     }
 
@@ -1012,9 +982,9 @@ impl App {
             Some((m, at)) if at.elapsed().as_secs() < 5 => m.clone(),
             _ => {
                 if e.resident {
-                    "常驻模式 · 关闭窗口后在托盘继续运行".to_string()
+                    "关闭窗口时最小化到托盘 · 常驻模式".to_string()
                 } else {
-                    "关闭窗口后在托盘继续运行 · 关游戏后自动退出".to_string()
+                    "关闭窗口时最小化到托盘 · 随游戏退出".to_string()
                 }
             }
         };
@@ -1040,7 +1010,7 @@ impl App {
             Some(v) => v.to_string(),
             None => "—".to_string(),
         };
-        g.text(&format!("引擎当前 {}", live), &f.small, t.sub, pad, ay + px(10.0), cw - px(16.0), px(22.0), Align::Far);
+        g.text(&format!("当前值 {}", live), &f.small, t.sub, pad, ay + px(10.0), cw - px(16.0), px(22.0), Align::Far);
         if e.cfg.fps < 0 {
             g.text("不限帧", &f.num_cjk, t.text, pad + px(14.0), ay + px(30.0), cw - px(28.0), px(54.0), Align::Near);
         } else {
@@ -1074,13 +1044,17 @@ impl App {
             g.text("正在查找帧率地址", &f.body, t.amber, pad + px(16.0), by + px(10.0), cw - px(32.0), px(24.0), Align::Near);
             g.text(&e.hint, &f.small, t.sub, pad + px(16.0), by + px(34.0), cw - px(32.0), px(22.0), Align::Near);
         } else {
-            g.text("保持解锁", &f.body, t.text, pad + px(16.0), by + px(10.0), px(200.0), px(24.0), Align::Near);
+            g.text("帧率解锁", &f.body, t.text, pad + px(16.0), by + px(10.0), px(200.0), px(24.0), Align::Near);
             let subt = if !e.keep {
-                format!("已暂停 · 游戏按自己的设置 {} 帧", e.game_value)
+                format!("已暂停 · 游戏设置 {} 帧", e.game_value)
             } else if e.state == St::Hold {
-                format!("游戏改回后自动恢复 · 已恢复 {} 次", e.rewrites)
+                format!("已生效 · 自动恢复 {} 次", e.rewrites)
+            } else if e.pid == 0 {
+                "等待游戏启动".to_string()
+            } else if matches!(e.state, St::WaitGame | St::WaitModule) {
+                "等待游戏加载".to_string()
             } else {
-                "游戏开起来后自动解锁".to_string()
+                "未生效".to_string()
             };
             g.text(&subt, &f.small, t.sub, pad + px(16.0), by + px(34.0), cw - px(90.0), px(22.0), Align::Near);
             toggle_switch(g, &t, pad + cw - px(56.0), by + (bh - px(20.0)) / 2.0, e.keep, s);
@@ -1091,13 +1065,13 @@ impl App {
         let file = if e.pid == 0 {
             "—"
         } else if e.adapted {
-            "已自动适配新版本"
+            "已适配新版本"
         } else if e.trusted {
-            "与记录一致"
+            "已验证"
         } else if matches!(e.state, St::WaitGame | St::WaitModule) {
             "读取中"
         } else {
-            "已变化"
+            "版本已变化"
         };
         let procs = if e.pid == 0 { "未运行".to_string() } else { format!("PetitPlanet · {}", e.pid) };
         let rows: [(&str, String, &Font); 3] = [
@@ -1123,14 +1097,12 @@ impl App {
         card(g, &t, pad, ay, cw, ah, if hv { t.card_hover } else { t.card }, px(8.0));
         g.text("隐藏全部界面", &f.body, t.text, pad + px(16.0), ay + px(14.0), px(220.0), px(24.0), Align::Near);
         let (sub, sc) = if c.hidden {
-            ("已隐藏 · 再按 F10 恢复", t.green)
+            ("已隐藏 · 快捷键 F10", t.green)
         } else {
             match c.st {
-                CamSt::NoGame => ("游戏开起来后可用", t.sub),
-                CamSt::Searching if c.want_hidden => ("正在查找界面摄像机，找到后自动隐藏", t.blue),
-                CamSt::Searching => ("正在查找界面摄像机…", t.blue),
-                CamSt::NotFound => ("没找到界面摄像机 · 可点下方重新查找", t.amber),
-                _ => ("在游戏里按 F10 切换 · 按钮仍能点到", t.sub),
+                CamSt::Searching => ("正在查找界面摄像机", t.blue),
+                CamSt::NotFound => ("未找到界面摄像机", t.amber),
+                _ => ("快捷键 F10", t.sub),
             }
         };
         g.text(sub, &f.small, sc, pad + px(16.0), ay + px(40.0), cw - px(90.0), px(22.0), Align::Near);
@@ -1142,16 +1114,16 @@ impl App {
         let (by, hh, rh) = (ay + ah + px(12.0), px(36.0), px(34.0));
         let bh = hh + rh * PARTS.len() as f32;
         card(g, &t, pad, by, cw, bh, t.card, px(8.0));
-        g.text("分开隐藏", &f.body, t.text, pad + px(16.0), by, px(120.0), hh, Align::Near);
+        g.text("单独隐藏", &f.body, t.text, pad + px(16.0), by, px(120.0), hh, Align::Near);
         let n = p.found.count_ones();
         let found_text = format!("已找到 {}/{}", n, PARTS.len());
         let (ps, pc) = match p.st {
-            PSt::NoGame => ("游戏开起来后可用", t.sub),
-            PSt::Idle if p.want != 0 => ("等游戏加载好后自动查找", t.sub),
-            PSt::Idle => ("选中后自动查找", t.sub),
-            PSt::Searching => ("查找中…", t.blue),
+            PSt::NoGame => ("游戏未运行", t.sub),
+            PSt::Idle if p.want != 0 => ("等待游戏加载", t.sub),
+            PSt::Idle => ("未启用", t.sub),
+            PSt::Searching => ("正在查找", t.blue),
             PSt::Ready => (found_text.as_str(), if n as usize == PARTS.len() { t.green } else { t.amber }),
-            PSt::NotFound => ("没找到 · 回主界面后点重新查找", t.amber),
+            PSt::NotFound => ("未找到", t.amber),
         };
         g.text(ps, &f.small, pc, pad, by, cw - px(16.0), hh, Align::Far);
         for (i, (label, _)) in PARTS.iter().enumerate() {
@@ -1164,21 +1136,11 @@ impl App {
             let on = p.want & bit != 0;
             g.text(label, &f.val, t.text, pad + px(16.0), ry, px(150.0), rh, Align::Near);
             if on && p.st == PSt::Ready && p.found & bit == 0 {
-                g.text("没找到", &f.small, t.amber, pad, ry, cw - px(68.0), rh, Align::Far);
+                g.text("未找到", &f.small, t.amber, pad, ry, cw - px(68.0), rh, Align::Far);
             }
             toggle_switch(g, &t, pad + cw - px(56.0), ry + (rh - px(20.0)) / 2.0, on, s);
             hits.push((Hit::Part(i), [pad, ry, cw, rh]));
         }
-        g.text(
-            "开关后立即生效 · 万一没反应，动一下鼠标或角色",
-            &f.small,
-            t.sub,
-            pad + px(4.0),
-            by + bh + px(8.0),
-            cw - px(8.0),
-            px(20.0),
-            Align::Near,
-        );
     }
 }
 
@@ -1196,13 +1158,12 @@ impl App {
         card(g, &t, pad, ay, cw, ah, if hv { t.card_hover } else { t.card }, px(8.0));
         g.text("自由视角", &f.body, t.text, pad + px(16.0), ay + px(14.0), px(220.0), px(24.0), Align::Near);
         let (sub, sc) = if c.on {
-            ("已开启 · 方向键移动，再按 F9 回到角色", t.green)
+            ("已开启 · 快捷键 F9", t.green)
         } else {
             match c.st {
-                FSt::NoGame => ("游戏开起来后可用", t.sub),
-                FSt::Searching => ("正在查找镜头结构…", t.blue),
-                FSt::NotFound => ("镜头还没准备好，进到游戏里会自动再找", t.amber),
-                _ => ("在游戏里按 F9 开关", t.sub),
+                FSt::Searching => ("正在查找镜头", t.blue),
+                FSt::NotFound => ("未找到镜头 · 自动重试中", t.amber),
+                _ => ("快捷键 F9", t.sub),
             }
         };
         g.text(sub, &f.small, sc, pad + px(16.0), ay + px(40.0), cw - px(90.0), px(22.0), Align::Near);
@@ -1210,23 +1171,13 @@ impl App {
         hits.push((Hit::FreeCam, [pad, ay, cw, ah]));
 
         let rows: [(&str, String, &Font); 4] = [
-            ("开关", "F9 · 游戏在前台时生效".to_string(), &f.val),
-            ("移动", "方向键（按镜头朝向）".to_string(), &f.val),
-            ("上下", "PageUp / PageDown".to_string(), &f.val),
+            ("转动", "鼠标".to_string(), &f.val),
+            ("移动", "方向键".to_string(), &f.val),
+            ("升降", "PageUp / PageDown".to_string(), &f.val),
             ("加速", "按住 Shift".to_string(), &f.val),
         ];
         let iy = ay + ah + px(12.0);
         info_card(g, &t, f, pad, iy, cw, s, &rows);
-        g.text(
-            "鼠标原地转视角，可垂直俯拍、仰拍；拍照模式也能用",
-            &f.small,
-            t.sub,
-            pad + px(4.0),
-            iy + px(36.0) * 4.0 + px(8.0),
-            cw - px(8.0),
-            px(20.0),
-            Align::Near,
-        );
     }
 }
 

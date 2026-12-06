@@ -391,7 +391,7 @@ impl FreeCam {
                 None => {
                     self.on = false;
                     ev.push(Ev::Log("没有闲着的点可以借，自由视角没开成。".to_string()));
-                    ev.push(Ev::Flash("现在没有可借的镜头点，先按 C 开一次相机再试".to_string()));
+                    ev.push(Ev::Flash("自由视角未就绪，请打开一次相机后重试".to_string()));
                 }
             }
             self.rig = Some(rig);
@@ -607,7 +607,7 @@ impl FreeCam {
                         }
                         if self.want_on {
                             self.want_on = false;
-                            ev.push(Ev::Flash("镜头还没准备好，进到游戏里再按一次 F9".to_string()));
+                            ev.push(Ev::Flash("未找到镜头，请进入游戏后重试".to_string()));
                         }
                     }
                 }
@@ -632,7 +632,7 @@ impl FreeCam {
                 self.fights = 0;
                 self.no_inplace = true;
                 ev.push(Ev::Log("游戏一直在改镜头设置，原地转行不通，改回绕着点转。".to_string()));
-                ev.push(Ev::Flash("这个镜头没法原地转，鼠标改回绕圈".to_string()));
+                ev.push(Ev::Flash("当前镜头不支持原地转动".to_string()));
             }
             self.ensure_swaps(g.h, &mut ev);
             // 当前镜头未知，1 秒后重新查找，之后每 10 秒一次
@@ -727,7 +727,7 @@ impl FreeCam {
         let g = match g {
             Some(g) => g,
             None => {
-                ev.push(Ev::Flash("游戏没在运行".to_string()));
+                ev.push(Ev::Flash("游戏未运行".to_string()));
                 return ev;
             }
         };
@@ -755,7 +755,7 @@ impl FreeCam {
             _ => {
                 self.want_on = true;
                 self.search(&g);
-                ev.push(Ev::Flash("正在查找镜头结构，找到后自动开启".to_string()));
+                ev.push(Ev::Flash("正在查找镜头，完成后自动开启".to_string()));
             }
         }
         ev

@@ -38,12 +38,6 @@ fn main() {
             Some("cands") => {
                 let _ = mem::find_candidates(dll);
             }
-            Some("icon") => unsafe {
-                let p = w(r"E:\Program Files\miHoYo Launcher\games\PetitPlanet Game\PetitPlanet.exe");
-                let mut ic = null_mut();
-                let mut id = 0u32;
-                windows_sys::Win32::UI::WindowsAndMessaging::PrivateExtractIconsW(p.as_ptr(), 0, 50, 50, &mut ic, &mut id, 1, 0);
-            },
             _ => {}
         }
         std::thread::sleep(std::time::Duration::from_secs(8));
@@ -878,7 +872,7 @@ fn main() {
             } else {
                 MessageBoxW(
                     null_mut(),
-                    w("已经有一个星布谷地工具箱（或旧的帧率解锁）在运行。\n请先在托盘里退出它，再打开这个。").as_ptr(),
+                    w("星布谷地工具箱或旧版帧率解锁正在运行，请先从托盘退出。").as_ptr(),
                     w("星布谷地工具箱").as_ptr(),
                     MB_OK | MB_ICONINFORMATION,
                 );
