@@ -1,9 +1,14 @@
 // 自由视角（Cinemachine）
 //
 // 游戏每帧更新当前镜头的跟随点，直接修改会被覆盖。改为将虚拟摄像机的 Follow / LookAt
-// 指向电视购物镜头的两个点（很少使用），再移动这对点。关闭时还原引用和位置。
+// 指向电视购物镜头的点（很少使用），再移动该点。
+//
+// 环绕镜头沿三条轨道旋转，将轨道缩小为 5 cm 的球面、注视点置于球心，即可原地转动，俯仰 ±85°。
+// 同时清零阻尼和注视偏移，避免移动时画面倾斜。第一人称拍照镜头无需处理。
+//
+// 修改前逐项校验，不符则退回环绕模式，关闭时写回原值。
 use crate::mem;
-use crate::scene::{self, CamRig};
+use crate::scene::{self, CamRig, Vcam};
 use crate::uicam::{Ev, GameRef};
 use crate::uiparts::trs_entry;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -26,6 +31,19 @@ const SLOTS: [u64; 5] = [0x70, 0x88, 0xA8, 0xB0, 0x200];
 const SPEED: f32 = 3.0; // m/s
 const FAST: f32 = 4.0; // Shift 倍率
 
+const POV_KEY: &str = "PhotographyRoot";
+const ORBIT_R: f32 = 0.05; // 球面半径（m）
+const MAX_PITCH: f32 = 85.0; // 俯仰上限
+// FreeLook 的 Y 轴，0 为最低轨道，1 为最高轨道
+const Y_VALUE: u64 = 0x108;
+const Y_SPEED: u64 = 0x110;
+const Y_MIN: u64 = 0x130;
+const Y_MAX: u64 = 0x134;
+/// rig 实际注视点的高度
+const RIG_LOOK_Y: u64 = 0x14C;
+/// 连续被游戏改回的次数上限（约 16 ms 一次）
+const FIGHT_LIMIT: u32 = 90;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FSt {
     NoGame,
@@ -33,6 +51,25 @@ pub enum FSt {
     Searching,
     Ready,
     NotFound,
+}
+
+/// guard：写入前需保持不变的 (地址, 值)
+struct Tune {
+    guard: Vec<(u64, u64)>,
+    addr: u64,
+    old: Vec<u8>,
+    new: Vec<u8>,
+}
+
+impl Tune {
+    fn guarded(&self, h: HANDLE) -> bool {
+        self.guard.iter().all(|&(a, v)| rd(h, a) == Some(v))
+    }
+
+    fn is_ours(&self, h: HANDLE) -> bool {
+        let mut b = vec![0u8; self.new.len()];
+        mem::read_bytes(h, self.addr, &mut b) && b == self.new
+    }
 }
 
 pub struct FreeCam {
@@ -47,6 +84,18 @@ pub struct FreeCam {
     swapped: Vec<(u64, u64)>,
     /// 借用点的原始位置
     saved: Option<([u8; 12], [u8; 12])>,
+    tuned: Vec<Tune>,
+    /// Y 轴原值：(地址, 值, guard)
+    axes: Vec<(u64, f32, Vec<(u64, u64)>)>,
+    /// (已接管的镜头, 是否原地转动)
+    taken: Vec<(&'static str, bool)>,
+    /// 借用点是否按第一人称镜头放置
+    at_pov: bool,
+    /// 连续 / 累计被改回的次数
+    fight: u32,
+    fights: u32,
+    /// 原地转动不可用，退回环绕模式
+    no_inplace: bool,
     last: Instant,
     pub live: Option<&'static str>,
     pub reswaps: u32,
@@ -60,8 +109,103 @@ fn rf(h: HANDLE, a: u64) -> f32 {
     mem::read_i32(h, a).map(|v| f32::from_bits(v as u32)).unwrap_or(f32::NAN)
 }
 
+fn bytes(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+fn read_vec(h: HANDLE, a: u64, n: usize) -> Option<Vec<u8>> {
+    let mut b = vec![0u8; n];
+    if mem::read_bytes(h, a, &mut b) {
+        Some(b)
+    } else {
+        None
+    }
+}
+
 fn entry_of(h: HANDLE, m: u64) -> Option<u64> {
     scene::go_of_managed_transform(h, m).and_then(|go| trs_entry(h, go))
+}
+
+/// 引擎组件与 C# 对象互相引用
+fn link((native, managed): (u64, u64)) -> Vec<(u64, u64)> {
+    vec![(native + 0x20, managed), (managed + 0x10, native)]
+}
+
+/// 四元数转朝向
+fn forward(q: [f32; 4]) -> [f32; 3] {
+    let [x, y, z, w] = q;
+    [2.0 * (x * z + w * y), 2.0 * (y * z - w * x), 1.0 - 2.0 * (x * x + y * y)]
+}
+
+/// 主摄像机的世界坐标和朝向
+fn camera_pose(h: HANDLE, cam_go: u64) -> Option<([f32; 3], [f32; 3])> {
+    let e = trs_entry(h, cam_go)?;
+    let p = [rf(h, e), rf(h, e + 4), rf(h, e + 8)];
+    let d = forward([rf(h, e + 16), rf(h, e + 20), rf(h, e + 24), rf(h, e + 28)]);
+    if p.iter().chain(d.iter()).all(|v| v.is_finite()) {
+        Some((p, d))
+    } else {
+        None
+    }
+}
+
+/// 半径 ORBIT_R 球面上的三条轨道：(高度, 半径)
+fn tiny_orbits() -> [f32; 6] {
+    let e = MAX_PITCH.to_radians();
+    [ORBIT_R * e.sin(), ORBIT_R * e.cos(), 0.0, ORBIT_R, -ORBIT_R * e.sin(), ORBIT_R * e.cos()]
+}
+
+/// 由朝向计算 Y 轴取值，避免开启时俯仰跳变
+fn y_axis_for(dir_y: f32) -> f32 {
+    let elevation = (-dir_y).clamp(-1.0, 1.0).asin().to_degrees();
+    (0.5 + elevation / (2.0 * MAX_PITCH)).clamp(0.02, 0.98)
+}
+
+/// 原轨道的俯仰范围，look 为注视偏移
+fn pitch_span(o: &[f32], look: f32) -> f32 {
+    let el = |h: f32, r: f32| (h - look).atan2(r.max(0.01)).to_degrees();
+    (el(o[0], o[1]) - el(o[4], o[5])).abs()
+}
+
+/// 计算原地转动所需的修改，校验失败返回原因且不写入
+#[allow(clippy::type_complexity)]
+fn plan_inplace(h: HANDLE, v: &Vcam, look_target: u64) -> Result<(Vec<Tune>, (u64, f32, Vec<(u64, u64)>)), String> {
+    let (slot, arr) = match v.orbits {
+        Some(x) if v.rigs.len() == 3 && v.rig_parts.len() == 3 => x,
+        _ => return Err(if v.note.is_empty() { "结构不全".to_string() } else { v.note.clone() }),
+    };
+    let vlink = link((v.native, v.managed));
+    let mut oguard = vlink.clone();
+    oguard.push((slot, arr));
+    let orbits = read_vec(h, arr + 0x20, 24).filter(|b| scene::orbits_ok(b)).ok_or("轨道数据不对")?;
+    let of: Vec<f32> = orbits.chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+    let (yv, ys) = (rf(h, v.managed + Y_VALUE), rf(h, v.managed + Y_SPEED));
+    if rf(h, v.managed + Y_MIN) != 0.0 || rf(h, v.managed + Y_MAX) != 1.0 || !(0.0..=1.0).contains(&yv) || !(ys > 0.0 && ys < 10000.0) {
+        return Err("竖直轴的数据不对".to_string());
+    }
+    let ly = entry_of(h, look_target).map(|e| rf(h, e + 4)).ok_or("读不到注视目标")?;
+    let mut tunes = Vec::new();
+    let mut look = 0.0;
+    for (rig, p) in v.rigs.iter().zip(&v.rig_parts) {
+        let aim = read_vec(h, p.aim.1, 0x80).filter(|b| scene::is_aim(b)).ok_or("瞄准组件的数据不对")?;
+        let body = read_vec(h, p.body.1, 0x80).filter(|b| scene::is_body(b)).ok_or("跟随组件的数据不对")?;
+        // 注视偏移应等于实际注视点与目标之差
+        let off = f32::from_le_bytes(aim[0x2C..0x30].try_into().unwrap());
+        let seen = rf(h, rig + RIG_LOOK_Y) - ly;
+        if !seen.is_finite() || (seen - off).abs() > 0.2 {
+            return Err(format!("注视偏移对不上（{:.2} / {:.2}）", off, seen));
+        }
+        look = off;
+        // 清零注视偏移、阻尼和死区
+        tunes.push(Tune { guard: link(p.aim), addr: p.aim.1 + 0x28, old: aim[0x28..0x34].to_vec(), new: bytes(&[0.0; 3]) });
+        tunes.push(Tune { guard: link(p.aim), addr: p.aim.1 + 0x40, old: aim[0x40..0x58].to_vec(), new: bytes(&[0.0, 0.0, 0.5, 0.5, 0.0, 0.0]) });
+        tunes.push(Tune { guard: link(p.body), addr: p.body.1 + 0x38, old: body[0x38..0x44].to_vec(), new: bytes(&[0.0; 3]) });
+    }
+    tunes.push(Tune { guard: oguard, addr: arr + 0x20, old: orbits, new: bytes(&tiny_orbits()) });
+    // 俯仰范围变大，按比例降低 Y 轴速度
+    let ratio = (pitch_span(&of, look) / (2.0 * MAX_PITCH)).clamp(0.2, 1.0);
+    tunes.push(Tune { guard: vlink.clone(), addr: v.managed + Y_SPEED, old: bytes(&[ys]), new: bytes(&[ys * ratio]) });
+    Ok((tunes, (v.managed + Y_VALUE, yv, vlink)))
 }
 
 impl FreeCam {
@@ -75,6 +219,13 @@ impl FreeCam {
             rx: None,
             swapped: Vec::new(),
             saved: None,
+            tuned: Vec::new(),
+            axes: Vec::new(),
+            taken: Vec::new(),
+            at_pov: false,
+            fight: 0,
+            fights: 0,
+            no_inplace: false,
             last: Instant::now(),
             live: None,
             reswaps: 0,
@@ -112,51 +263,108 @@ impl FreeCam {
         self.st = FSt::Searching;
     }
 
-    /// 替换当前镜头的引用，被游戏改回时重新替换
+    /// 接管当前镜头，被游戏改回时重新替换
     fn ensure_swaps(&mut self, h: HANDLE, ev: &mut Vec<Ev>) {
-        let rig = match &self.rig {
-            Some(r) => r,
-            None => return,
-        };
-        self.live = None;
-        for v in &rig.vcams {
-            let enabled = rd(h, v.native + 0x30).map(|x| x as u8) == Some(1);
-            if !enabled || rd(h, v.managed + 0x10) != Some(v.native) {
-                continue;
+        if let Some(rig) = self.rig.take() {
+            self.live = None;
+            for v in &rig.vcams {
+                self.take_over(h, &rig, v, ev);
             }
-            self.live = Some(v.key);
-            let f = rd(h, v.managed + 0x70).unwrap_or(0);
-            let l = rd(h, v.managed + 0x88).unwrap_or(0);
-            if f == rig.follow_m && l == rig.lookat_m {
-                continue;
-            }
-            if f < 0x10000 || l < 0x10000 {
-                continue;
-            }
-            // 首次开启时放到当前目标位置，避免画面跳变
-            if self.saved.is_none() {
-                if let (Some(fe), Some(le), Some(ofe), Some(ole)) =
-                    (entry_of(h, f), entry_of(h, l), entry_of(h, rig.follow_m), entry_of(h, rig.lookat_m))
-                {
-                    let (mut a, mut b, mut fp, mut lp) = ([0u8; 12], [0u8; 12], [0u8; 12], [0u8; 12]);
-                    if mem::read_bytes(h, ofe, &mut a) && mem::read_bytes(h, ole, &mut b) && mem::read_bytes(h, fe, &mut fp) && mem::read_bytes(h, le, &mut lp) {
-                        self.saved = Some((a, b));
-                        mem::write_bytes(h, ofe, &fp);
-                        mem::write_bytes(h, ole, &lp);
-                    }
-                } else {
-                    continue;
+            self.rig = Some(rig);
+        }
+    }
+
+    fn take_over(&mut self, h: HANDLE, rig: &CamRig, v: &Vcam, ev: &mut Vec<Ev>) {
+        let enabled = rd(h, v.native + 0x30).map(|x| x as u8) == Some(1);
+        if !enabled || rd(h, v.managed + 0x10) != Some(v.native) {
+            return;
+        }
+        self.live = Some(v.key);
+        let f = rd(h, v.managed + 0x70).unwrap_or(0);
+        let l = rd(h, v.managed + 0x88).unwrap_or(0);
+        if f < 0x10000 || l < 0x10000 {
+            return;
+        }
+        let pov = v.key == POV_KEY;
+        let known = self.taken.iter().find(|(k, _)| *k == v.key).map(|x| x.1);
+        // 首次接管，判断能否原地转动
+        let mut why = String::new();
+        let mut plan = None;
+        if known.is_none() && !pov {
+            if self.no_inplace {
+                why = "这次游戏里行不通".to_string();
+            } else {
+                match plan_inplace(h, v, l) {
+                    Ok(p) => plan = Some(p),
+                    Err(e) => why = e,
                 }
             }
-            let already = self.swapped.iter().any(|(a, _)| *a == v.managed + 0x70);
+        }
+        let inplace = known.unwrap_or(plan.is_some());
+        // 原地转动时跟随点与注视点相同
+        let look_m = if inplace { rig.follow_m } else { rig.lookat_m };
+        let pose = camera_pose(h, rig.cam_go);
+
+        // 保存借用点的位置，再放到画面不跳变的位置
+        if self.saved.is_none() {
+            let (ofe, ole, fe, le) = match (entry_of(h, rig.follow_m), entry_of(h, rig.lookat_m), entry_of(h, f), entry_of(h, l)) {
+                (Some(a), Some(b), Some(c), Some(d)) => (a, b, c, d),
+                _ => return,
+            };
+            let (mut a, mut b, mut fp, mut lp) = ([0u8; 12], [0u8; 12], [0u8; 12], [0u8; 12]);
+            if !(mem::read_bytes(h, ofe, &mut a) && mem::read_bytes(h, ole, &mut b) && mem::read_bytes(h, fe, &mut fp) && mem::read_bytes(h, le, &mut lp)) {
+                return;
+            }
+            self.saved = Some((a, b));
+            self.at_pov = pov;
+            match (&plan, pose) {
+                // 球心位于镜头前方一个半径处
+                (Some(_), Some((p, d))) => {
+                    let c: Vec<f32> = (0..3).map(|k| p[k] + d[k] * ORBIT_R).collect();
+                    mem::write_bytes(h, ofe, &bytes(&c));
+                }
+                _ => {
+                    mem::write_bytes(h, ofe, &fp);
+                    mem::write_bytes(h, ole, &lp);
+                }
+            }
+        } else if self.at_pov != pov {
+            // 第一人称镜头高于跟随点，切换时补偿高度
+            let body = rig.vcams.iter().find(|x| x.key == POV_KEY).and_then(|x| x.pov_body);
+            let off = body.map(|b| rf(h, b.1 + 0x30)).unwrap_or(0.0);
+            if let Some(e) = entry_of(h, rig.follow_m) {
+                let y = rf(h, e + 4) + if pov { -off } else { off };
+                if y.is_finite() && off.abs() < 5.0 {
+                    mem::write_bytes(h, e + 4, &y.to_le_bytes());
+                }
+            }
+            self.at_pov = pov;
+        }
+
+        if let Some((tunes, axis)) = plan {
+            for t in &tunes {
+                mem::write_bytes(h, t.addr, &t.new);
+            }
+            if let Some((_, d)) = pose {
+                mem::write_bytes(h, axis.0, &y_axis_for(d[1]).to_le_bytes());
+            }
+            self.tuned.extend(tunes);
+            self.axes.push(axis);
+        }
+
+        let ours = |p: u64| p == rig.follow_m || p == rig.lookat_m;
+        if !(ours(f) && ours(l)) {
             for obj in std::iter::once(v.managed).chain(v.rigs.iter().copied()) {
                 for off in SLOTS {
                     let addr = obj + off;
                     let cur = rd(h, addr).unwrap_or(0);
+                    if ours(cur) {
+                        continue;
+                    }
                     let new = if cur == f {
                         rig.follow_m
                     } else if cur == l {
-                        rig.lookat_m
+                        look_m
                     } else {
                         continue;
                     };
@@ -166,24 +374,41 @@ impl FreeCam {
                     mem::write_bytes(h, addr, &new.to_le_bytes());
                 }
             }
-            if already {
+            if known.is_some() {
                 self.reswaps += 1;
                 if self.reswaps <= 3 {
                     ev.push(Ev::Log("游戏把镜头目标改回去了，已重新接管。".to_string()));
                 }
-            } else {
-                ev.push(Ev::Log(format!("自由视角接管了镜头（{}）。", v.key)));
             }
+        }
+        if known.is_none() {
+            self.taken.push((v.key, inplace));
+            ev.push(Ev::Log(if pov || inplace {
+                format!("自由视角接管了镜头（{}，鼠标原地转）。", v.key)
+            } else {
+                format!("自由视角接管了镜头（{}，鼠标仍绕着点转：{}）。", v.key, why)
+            }));
         }
     }
 
-    /// 还原引用和借用点
+    /// 还原引用、镜头设置和借用点
     fn release(&mut self, h: HANDLE) {
         if let Some(rig) = &self.rig {
             for (addr, orig) in self.swapped.drain(..) {
                 let cur = rd(h, addr).unwrap_or(0);
                 if cur == rig.follow_m || cur == rig.lookat_m {
                     mem::write_bytes(h, addr, &orig.to_le_bytes());
+                }
+            }
+            for t in self.tuned.drain(..) {
+                // 已被游戏改动的不还原
+                if t.guarded(h) && t.is_ours(h) {
+                    mem::write_bytes(h, t.addr, &t.old);
+                }
+            }
+            for (addr, v, guard) in self.axes.drain(..) {
+                if guard.iter().all(|&(a, x)| rd(h, a) == Some(x)) {
+                    mem::write_bytes(h, addr, &v.to_le_bytes());
                 }
             }
             if let Some((a, b)) = self.saved.take() {
@@ -194,9 +419,22 @@ impl FreeCam {
             }
         }
         self.swapped.clear();
+        self.tuned.clear();
+        self.axes.clear();
+        self.taken.clear();
         self.saved = None;
         self.live = None;
+        self.fight = 0;
         KEYS.store(0, Ordering::Relaxed);
+    }
+
+    fn fights_note(&mut self) -> String {
+        let n = std::mem::take(&mut self.fights);
+        if n > 0 {
+            format!("（期间游戏改过 {} 次镜头设置，都已改回）", n)
+        } else {
+            String::new()
+        }
     }
 
     /// 每 0.5 秒调用
@@ -241,12 +479,20 @@ impl FreeCam {
             self.search(&g);
         }
         if self.on && self.st == FSt::Ready {
+            if self.fight > FIGHT_LIMIT {
+                // 设置持续被改回，退回环绕模式
+                self.release(g.h);
+                self.fights = 0;
+                self.no_inplace = true;
+                ev.push(Ev::Log("游戏一直在改镜头设置，原地转行不通，改回绕着点转。".to_string()));
+                ev.push(Ev::Flash("这个镜头没法原地转，鼠标改回绕圈".to_string()));
+            }
             self.ensure_swaps(g.h, &mut ev);
         }
         ev
     }
 
-    /// 每 16 ms 调用，移动借用点
+    /// 每 16 ms 调用：保持镜头设置，处理移动和变焦
     pub fn move_tick(&mut self, g: Option<GameRef>, game_in_front: bool) {
         let dt = self.last.elapsed().as_secs_f32().min(0.05);
         self.last = Instant::now();
@@ -254,37 +500,43 @@ impl FreeCam {
             (Some(g), Some(r)) if self.on && g.pid == self.pid => (g, r),
             _ => return,
         };
+        let mut touched = false;
+        for t in &self.tuned {
+            if !t.is_ours(g.h) && t.guarded(g.h) {
+                mem::write_bytes(g.h, t.addr, &t.new);
+                touched = true;
+            }
+        }
+        if touched {
+            self.fight += 1;
+            self.fights += 1;
+        } else {
+            self.fight = 0;
+        }
         let k = KEYS.load(Ordering::Relaxed);
         if k == 0 || !game_in_front {
             return;
         }
-        // 主摄像机没有父级，本地旋转即世界旋转
-        let ce = match trs_entry(g.h, rig.cam_go) {
-            Some(e) => e,
+        let d = match camera_pose(g.h, rig.cam_go) {
+            Some((_, d)) => d,
             None => return,
         };
-        let (qx, qy, qz, qw) = (rf(g.h, ce + 16), rf(g.h, ce + 20), rf(g.h, ce + 24), rf(g.h, ce + 28));
-        let (fx, fz) = (2.0 * (qx * qz + qw * qy), 1.0 - 2.0 * (qx * qx + qy * qy));
-        let n = (fx * fx + fz * fz).sqrt();
-        if !n.is_finite() || n < 1e-4 {
+        let n = (d[0] * d[0] + d[2] * d[2]).sqrt();
+        if n < 1e-4 {
             return;
         }
-        let (fx, fz) = (fx / n, fz / n);
+        let (fx, fz) = (d[0] / n, d[2] / n);
         let (rx, rz) = (fz, -fx);
         let axis = |pos: u32, neg: u32| (k & pos != 0) as i32 as f32 - (k & neg != 0) as i32 as f32;
         let (a_f, a_r, a_u) = (axis(K_FWD, K_BACK), axis(K_RIGHT, K_LEFT), axis(K_UP, K_DOWN));
         let fast = unsafe { GetAsyncKeyState(VK_SHIFT as i32) } < 0;
         let step = SPEED * if fast { FAST } else { 1.0 } * dt;
-        let d = ((a_f * fx + a_r * rx) * step, a_u * step, (a_f * fz + a_r * rz) * step);
+        let mv = [(a_f * fx + a_r * rx) * step, a_u * step, (a_f * fz + a_r * rz) * step];
         for m in [rig.follow_m, rig.lookat_m] {
             if let Some(e) = entry_of(g.h, m) {
-                let p = (rf(g.h, e) + d.0, rf(g.h, e + 4) + d.1, rf(g.h, e + 8) + d.2);
-                if p.0.is_finite() && p.1.is_finite() && p.2.is_finite() {
-                    let mut b = [0u8; 12];
-                    b[0..4].copy_from_slice(&p.0.to_le_bytes());
-                    b[4..8].copy_from_slice(&p.1.to_le_bytes());
-                    b[8..12].copy_from_slice(&p.2.to_le_bytes());
-                    mem::write_bytes(g.h, e, &b);
+                let p = [rf(g.h, e) + mv[0], rf(g.h, e + 4) + mv[1], rf(g.h, e + 8) + mv[2]];
+                if p.iter().all(|v| v.is_finite()) {
+                    mem::write_bytes(g.h, e, &bytes(&p));
                 }
             }
         }
@@ -305,7 +557,8 @@ impl FreeCam {
         if self.on {
             self.release(g.h);
             self.on = false;
-            ev.push(Ev::Log("关闭自由视角，镜头还给游戏。".to_string()));
+            let note = self.fights_note();
+            ev.push(Ev::Log(format!("关闭自由视角，镜头还给游戏{}。", note)));
             return ev;
         }
         match self.st {
@@ -333,6 +586,7 @@ impl FreeCam {
                     self.release(g.h);
                     self.on = false;
                 }
+                self.no_inplace = false;
                 self.rig = None;
                 self.search(&g);
             }
@@ -346,7 +600,8 @@ impl FreeCam {
             if self.on && g.pid == self.pid {
                 self.release(g.h);
                 self.on = false;
-                ev.push(Ev::Log("退出：镜头还给游戏。".to_string()));
+                let note = self.fights_note();
+                ev.push(Ev::Log(format!("退出：镜头还给游戏{}。", note)));
             }
         }
         ev
@@ -357,3 +612,69 @@ impl FreeCam {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn obj(fields: &[(usize, f32)], bind: Option<i32>) -> Vec<u8> {
+        let mut b = vec![0u8; 0x80];
+        for &(o, v) in fields {
+            b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        if let Some(i) = bind {
+            b[0x28..0x2C].copy_from_slice(&i.to_le_bytes());
+        }
+        b
+    }
+
+    // 数据取自游戏内的实际组件
+    #[test]
+    fn recognises_real_components() {
+        let dialog_aim = obj(&[(0x2C, 0.4), (0x48, 0.5), (0x4C, 0.5)], None);
+        let tv_aim = obj(&[(0x30, -1.0), (0x48, 0.5), (0x4C, 0.5)], None);
+        let dialog_body = obj(&[(0x2C, 2.349), (0x30, 1.05), (0x34, 2.177), (0x5C, 10.303)], Some(1));
+        let pov_body = obj(&[(0x30, 0.75), (0x5C, -5.137)], Some(1));
+        let pov_aim = obj(&[(0x30, 4.687), (0x38, 300.0), (0x3C, 0.1), (0x40, 0.1), (0x58, -89.0), (0x5C, 89.0)], None);
+        for a in [&dialog_aim, &tv_aim] {
+            assert!(scene::is_aim(a) && !scene::is_body(a));
+        }
+        for b in [&dialog_body, &pov_body] {
+            assert!(scene::is_body(b) && !scene::is_aim(b));
+        }
+        assert!(!scene::is_aim(&pov_aim) && !scene::is_body(&pov_aim));
+        assert!(!scene::is_aim(&vec![0u8; 0x80]) && !scene::is_body(&vec![0u8; 0x80]));
+    }
+
+    #[test]
+    fn tiny_orbits_are_a_small_sphere_and_pass_their_own_layout() {
+        let o = tiny_orbits();
+        for k in 0..3 {
+            assert!(((o[k * 2].powi(2) + o[k * 2 + 1].powi(2)).sqrt() - ORBIT_R).abs() < 1e-6);
+        }
+        assert!(o[0] > o[2] && o[2] > o[4]);
+        // 缩小后的轨道不应视为原始数据
+        assert!(!scene::orbits_ok(&bytes(&o)));
+        assert!(scene::orbits_ok(&bytes(&[4.5, 1.75, 2.5, 3.0, 0.4, 1.3])));
+    }
+
+    #[test]
+    fn pitch_maps_to_axis() {
+        assert!((y_axis_for(0.0) - 0.5).abs() < 1e-6);
+        assert!(y_axis_for(-0.5) > 0.5); // 向下看对应高处
+        assert!(y_axis_for(0.5) < 0.5);
+        assert!((y_axis_for(-(85f32.to_radians().sin())) - 0.98).abs() < 1e-6);
+        let s = pitch_span(&[4.5, 1.75, 2.5, 3.0, 0.4, 1.3], 0.75);
+        assert!(s > 60.0 && s < 110.0, "{s}");
+    }
+
+    #[test]
+    fn forward_of_known_camera() {
+        // 镜头位于 (12.516,2.436,13.558)，注视 (10.341,1.431,9.507)
+        let d = forward([-0.026, 0.964, -0.104, -0.242]);
+        let v = [10.341 - 12.516, 1.431 - 2.436, 9.507 - 13.558f32];
+        let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2] as f32).sqrt();
+        let m = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt(); // 四元数仅三位小数，长度不为 1
+        let dot = (d[0] * v[0] + d[1] * v[1] + d[2] * v[2]) / (n * m);
+        assert!(dot > 0.9999, "{dot}");
+    }
+}

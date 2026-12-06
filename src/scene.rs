@@ -540,6 +540,102 @@ pub struct Vcam {
     pub native: u64,
     pub managed: u64,
     pub rigs: Vec<u64>,
+    /// 上中下三条轨道：(引用地址, 数组对象)
+    pub orbits: Option<(u64, u64)>,
+    /// 顺序同 rigs
+    pub rig_parts: Vec<RigParts>,
+    /// 第一人称拍照镜头的 Transposer
+    pub pov_body: Option<(u64, u64)>,
+    /// 结构不完整的原因
+    pub note: String,
+}
+
+/// (引擎组件, C# 对象)
+pub struct RigParts {
+    pub aim: (u64, u64),
+    pub body: (u64, u64),
+}
+
+fn fat(b: &[u8], o: usize) -> f32 {
+    f32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+}
+
+fn within(v: f32, lo: f32, hi: f32) -> bool {
+    v.is_finite() && v >= lo && v <= hi
+}
+
+/// Transposer：+0x28 绑定模式，+0x2C 偏移，+0x38 阻尼
+pub fn is_body(b: &[u8]) -> bool {
+    b.len() >= 0x70
+        && (1..=5).contains(&i32::from_le_bytes(b[0x28..0x2C].try_into().unwrap()))
+        && (0..3).all(|k| within(fat(b, 0x2C + k * 4), -100.0, 100.0) && within(fat(b, 0x38 + k * 4), 0.0, 20.0))
+}
+
+/// Composer：+0x28 注视偏移，+0x40 阻尼，+0x48 屏幕位置，+0x50 死区，+0x58 软区
+pub fn is_aim(b: &[u8]) -> bool {
+    b.len() >= 0x70
+        && !is_body(b)
+        && (0..3).all(|k| within(fat(b, 0x28 + k * 4), -10.0, 10.0))
+        && within(fat(b, 0x40), 0.0, 20.0)
+        && within(fat(b, 0x44), 0.0, 20.0)
+        && within(fat(b, 0x48), 0.05, 0.95)
+        && within(fat(b, 0x4C), 0.05, 0.95)
+        && (0..4).all(|k| within(fat(b, 0x50 + k * 4), 0.0, 2.0))
+}
+
+/// 校验三条轨道的 (高度, 半径)
+pub fn orbits_ok(b: &[u8]) -> bool {
+    b.len() >= 24
+        && (0..3).all(|k| within(fat(b, k * 8), -50.0, 50.0) && within(fat(b, k * 8 + 4), 0.0, 50.0))
+        && (0..3).any(|k| fat(b, k * 8 + 4) > 0.3)
+        && fat(b, 0) > fat(b, 16)
+}
+
+/// 查找 Composer 和 Transposer，同类多于一个视为无法识别
+fn rig_parts_of(h: HANDLE, cm: u64) -> (Option<(u64, u64)>, Option<(u64, u64)>) {
+    let (mut aims, mut bodies) = (Vec::new(), Vec::new());
+    for n in go_components(h, cm).into_iter().skip(1) {
+        let m = match managed_of(h, n) {
+            Some(m) => m,
+            None => continue,
+        };
+        let mut b = [0u8; 0x80];
+        if !mem::read_bytes(h, m, &mut b) {
+            continue;
+        }
+        if is_body(&b) {
+            bodies.push((n, m));
+        } else if is_aim(&b) {
+            aims.push((n, m));
+        }
+    }
+    let one = |v: Vec<(u64, u64)>| if v.len() == 1 { Some(v[0]) } else { None };
+    (one(aims), one(bodies))
+}
+
+/// 查找指向轨道数组的引用
+fn find_orbits(h: HANDLE, managed: u64) -> Option<(u64, u64)> {
+    let mut hits = Vec::new();
+    for off in (0x1D8..0x300u64).step_by(8) {
+        let arr = match read_u64(h, managed + off) {
+            Some(p) if heap_ptr(p) => p,
+            _ => continue,
+        };
+        // C# 数组：+0x10 bounds，+0x18 长度，+0x20 数据
+        if read_u64(h, arr + 0x10) != Some(0) || read_u64(h, arr + 0x18) != Some(3) {
+            continue;
+        }
+        let mut b = [0u8; 24];
+        if mem::read_bytes(h, arr + 0x20, &mut b) && orbits_ok(&b) {
+            hits.push((managed + off, arr));
+        }
+    }
+    hits.dedup_by_key(|x| x.1);
+    if hits.len() == 1 {
+        Some(hits[0])
+    } else {
+        None
+    }
 }
 
 pub struct CamRig {
@@ -595,15 +691,26 @@ pub fn camera_rig(pid: u32, base: u64, size: u64) -> Option<CamRig> {
                     Some(m) => m,
                     None => continue,
                 };
-                let mut rigs = Vec::new();
+                let (mut rigs, mut rig_parts) = (Vec::new(), Vec::new());
+                let mut note = String::new();
                 for rig in ["TopRig", "MiddleRig", "BottomRig"] {
                     if let Some(rg) = find(&format!("{}/{}", path, rig)) {
                         if let Some(m) = go_components(h, rg).get(1).and_then(|&n| managed_of(h, n)) {
                             rigs.push(m);
+                            match find(&format!("{}/{}/cm", path, rig)).map(|cm| rig_parts_of(h, cm)) {
+                                Some((Some(aim), Some(body))) => rig_parts.push(RigParts { aim, body }),
+                                Some((a, b)) => note += &format!("{} 没认出{}{}；", rig, if a.is_none() { "瞄准组件" } else { "" }, if b.is_none() { "跟随组件" } else { "" }),
+                                None => note += &format!("{} 没有 cm；", rig),
+                            }
                         }
                     }
                 }
-                vcams.push(Vcam { key, native, managed, rigs });
+                let orbits = if rigs.is_empty() { None } else { find_orbits(h, managed) };
+                if !rigs.is_empty() && orbits.is_none() {
+                    note += "没找到轨道数据；";
+                }
+                let pov_body = if rigs.is_empty() { find(&format!("{}/cm", path)).and_then(|cm| rig_parts_of(h, cm).1) } else { None };
+                vcams.push(Vcam { key, native, managed, rigs, orbits, rig_parts, pov_body, note });
             }
             // 电视购物镜头的跟随点和注视点
             let tv = find("CameraRoot/TVShoppingRoot/CamFixed(Clone)")?;
