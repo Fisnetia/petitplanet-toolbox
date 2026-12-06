@@ -1201,7 +1201,7 @@ impl App {
             match c.st {
                 FSt::NoGame => ("游戏开起来后可用", t.sub),
                 FSt::Searching => ("正在查找镜头结构…", t.blue),
-                FSt::NotFound => ("没找到镜头结构（游戏可能更新了）", t.amber),
+                FSt::NotFound => ("镜头还没准备好，进到游戏里会自动再找", t.amber),
                 _ => ("在游戏里按 F9 开关", t.sub),
             }
         };

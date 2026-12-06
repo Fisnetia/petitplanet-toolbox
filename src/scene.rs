@@ -641,9 +641,42 @@ fn find_orbits(h: HANDLE, managed: u64) -> Option<(u64, u64)> {
 pub struct CamRig {
     pub cam_go: u64,
     pub vcams: Vec<Vcam>,
-    /// 电视购物镜头的跟随点和注视点（C# Transform）
+    /// 按使用频率从低到高
+    pub pairs: Vec<Pair>,
+}
+
+/// 镜头的跟随点和注视点（C# Transform），镜头空闲时游戏不会修改
+#[derive(Clone)]
+pub struct Pair {
+    pub key: String,
+    /// 所属的虚拟摄像机，可能尚未创建
+    pub vcam: Option<u64>,
     pub follow_m: u64,
     pub lookat_m: u64,
+}
+
+/// 借用优先级，越少用越靠前
+pub fn pair_rank(key: &str) -> usize {
+    const ORDER: [&str; 13] = [
+        "TVShopping", "GachaPage2", "CurioShopPage1", "CodexScene", "Selfie", "FishSprintLeft", "FishSprintR", "ChatHistory",
+        "HardFollow", "FishFreeLook", "Phone", "UIBackpack", "Dialog",
+    ];
+    match key {
+        "TpsPhotography" => 100,
+        "Photography" => 101,
+        _ => ORDER.iter().position(|k| *k == key).unwrap_or(50),
+    }
+}
+
+/// 单位变换，子对象的本地坐标等于世界坐标
+fn is_identity(h: HANDLE, go: u64) -> bool {
+    let mut b = [0u8; 48];
+    match crate::uiparts::trs_entry(h, go) {
+        Some(e) if mem::read_bytes(h, e, &mut b) => {
+            (0..3).all(|k| fat(&b, k * 4).abs() < 0.001 && fat(&b, 16 + k * 4).abs() < 0.001 && (fat(&b, 32 + k * 4) - 1.0).abs() < 0.001)
+        }
+        _ => false,
+    }
 }
 
 /// 引擎组件对应的 C# 对象，校验双向引用
@@ -665,17 +698,21 @@ pub fn go_of_managed_transform(h: HANDLE, m: u64) -> Option<u64> {
     read_u64(h, native + OFF_COMP_GO)
 }
 
-/// 查找主摄像机、三个虚拟摄像机和借用的点
-pub fn camera_rig(pid: u32, base: u64, size: u64) -> Option<CamRig> {
-    let st = state(pid, base, size)?;
+/// 查找主摄像机、可接管的虚拟摄像机和可借用的点，失败返回原因
+pub fn camera_rig(pid: u32, base: u64, size: u64) -> Result<CamRig, String> {
+    let st = state(pid, base, size).ok_or("读不到对象表")?;
     unsafe {
         let h = OpenProcess(0x0010 | 0x0400, 0, pid);
         if h.is_null() {
-            return None;
+            return Err("打不开游戏进程".to_string());
         }
         let r = (|| {
-            let find = |p: &str| st.gos.iter().find(|(_, g)| g.path == p).map(|(&a, _)| a);
-            let cam_go = find("MainCamera(Clone)")?;
+            let by_path: HashMap<&str, u64> = st.gos.iter().map(|(&a, g)| (g.path.as_str(), a)).collect();
+            let find = |p: &str| by_path.get(p).copied();
+            let mut keys: Vec<&str> = by_path.keys().filter_map(|p| p.strip_prefix("CameraRoot/")).filter(|p| !p.contains('/')).map(|p| p.strip_suffix("Root").unwrap_or(p)).collect();
+            keys.sort_by_key(|k| (pair_rank(k), *k));
+            let have = || if keys.is_empty() { "没有任何镜头".to_string() } else { format!("现有镜头：{}", keys.join("、")) };
+            let cam_go = find("MainCamera(Clone)").ok_or_else(|| format!("没有主摄像机，可能还没进游戏（{}）", have()))?;
             let mut vcams = Vec::new();
             for key in ["FreeLookRoot", "TpsPhotographyRoot", "PhotographyRoot"] {
                 let prefix = format!("CameraRoot/{}/", key);
@@ -712,17 +749,32 @@ pub fn camera_rig(pid: u32, base: u64, size: u64) -> Option<CamRig> {
                 let pov_body = if rigs.is_empty() { find(&format!("{}/cm", path)).and_then(|cm| rig_parts_of(h, cm).1) } else { None };
                 vcams.push(Vcam { key, native, managed, rigs, orbits, rig_parts, pov_body, note });
             }
-            // 电视购物镜头的跟随点和注视点
-            let tv = find("CameraRoot/TVShoppingRoot/CamFixed(Clone)")?;
-            let tvm = managed_of(h, *go_components(h, tv).get(1)?)?;
-            let follow_m = read_u64(h, tvm + 0x70)?;
-            let lookat_m = read_u64(h, tvm + 0x88)?;
-            let fname = go_of_managed_transform(h, follow_m).and_then(|g| go_name(h, g));
-            let lname = go_of_managed_transform(h, lookat_m).and_then(|g| go_name(h, g));
-            if fname.as_deref() != Some("TVShoppingFollow") || lname.as_deref() != Some("TVShoppingLookAt") || vcams.is_empty() {
-                return None;
+            if vcams.is_empty() {
+                return Err(format!("没有可以接管的镜头，可能还没进游戏（{}）", have()));
             }
-            Some(CamRig { cam_go, vcams, follow_m, lookat_m })
+            // 室外镜头的点每帧被游戏修改，不可借用
+            let (mut pairs, mut skipped) = (Vec::new(), Vec::new());
+            let root_ok = find("CameraRoot").map(|g| is_identity(h, g)).unwrap_or(false);
+            if root_ok {
+                for key in keys.iter().filter(|k| **k != "FreeLook") {
+                    let dir = format!("CameraRoot/{}Root", key);
+                    let wrap = |name: &str| find(&format!("{}/{}{}", dir, key, name)).and_then(|g| go_components(h, g).first().copied()).and_then(|n| managed_of(h, n));
+                    if let (Some(rg), Some(follow_m), Some(lookat_m)) = (find(&dir), wrap("Follow"), wrap("LookAt")) {
+                        if !is_identity(h, rg) {
+                            skipped.push(*key);
+                            continue;
+                        }
+                        let prefix = format!("{}/Cam", dir);
+                        let vcam = by_path.iter().find(|(p, _)| p.starts_with(&prefix) && p.matches('/').count() == 2).and_then(|(_, &g)| go_components(h, g).get(1).copied());
+                        pairs.push(Pair { key: key.to_string(), vcam, follow_m, lookat_m });
+                    }
+                }
+            }
+            if pairs.is_empty() {
+                let why = if !root_ok { "镜头根对象不在原点".to_string() } else if !skipped.is_empty() { format!("{} 不在原点", skipped.join("、")) } else { "都还没创建".to_string() };
+                return Err(format!("没有可以借的点：{}（{}）", why, have()));
+            }
+            Ok(CamRig { cam_go, vcams, pairs })
         })();
         CloseHandle(h);
         r
