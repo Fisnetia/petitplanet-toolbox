@@ -1218,7 +1218,7 @@ impl App {
         let iy = ay + ah + px(12.0);
         info_card(g, &t, f, pad, iy, cw, s, &rows);
         g.text(
-            "鼠标原地转视角，上下约 ±85°；拍照模式里也能用",
+            "鼠标原地转视角，可垂直俯拍、仰拍；拍照模式也能用",
             &f.small,
             t.sub,
             pad + px(4.0),

@@ -3,7 +3,7 @@
 // 游戏每帧更新当前镜头的跟随点，直接修改会被覆盖。改为将虚拟摄像机的 Follow / LookAt
 // 指向电视购物镜头的点（很少使用），再移动该点。
 //
-// 环绕镜头沿三条轨道旋转，将轨道缩小为 5 cm 的球面、注视点置于球心，即可原地转动，俯仰 ±85°。
+// 环绕镜头沿三条轨道旋转，将轨道缩小为 10 cm 的球面、注视点置于球心，即可原地转动，俯仰 ±89°。
 // 同时清零阻尼和注视偏移，避免移动时画面倾斜。第一人称拍照镜头无需处理。
 //
 // 修改前逐项校验，不符则退回环绕模式，关闭时写回原值。
@@ -32,8 +32,8 @@ const SPEED: f32 = 3.0; // m/s
 const FAST: f32 = 4.0; // Shift 倍率
 
 const POV_KEY: &str = "PhotographyRoot";
-const ORBIT_R: f32 = 0.05; // 球面半径（m）
-const MAX_PITCH: f32 = 85.0; // 俯仰上限
+const ORBIT_R: f32 = 0.10; // 球面半径（m），过小会因浮点精度抖动
+const MAX_PITCH: f32 = 89.0; // 90° 时 up 向量未定义
 // FreeLook 的 Y 轴，0 为最低轨道，1 为最高轨道
 const Y_VALUE: u64 = 0x108;
 const Y_SPEED: u64 = 0x110;
@@ -662,7 +662,7 @@ mod tests {
         assert!((y_axis_for(0.0) - 0.5).abs() < 1e-6);
         assert!(y_axis_for(-0.5) > 0.5); // 向下看对应高处
         assert!(y_axis_for(0.5) < 0.5);
-        assert!((y_axis_for(-(85f32.to_radians().sin())) - 0.98).abs() < 1e-6);
+        assert!((y_axis_for(-(89f32.to_radians().sin())) - 0.98).abs() < 1e-6);
         let s = pitch_span(&[4.5, 1.75, 2.5, 3.0, 0.4, 1.3], 0.75);
         assert!(s > 60.0 && s < 110.0, "{s}");
     }
