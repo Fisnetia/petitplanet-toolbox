@@ -31,7 +31,7 @@ const SLOTS: [u64; 5] = [0x70, 0x88, 0xA8, 0xB0, 0x200];
 const SPEED: f32 = 3.0; // m/s
 const FAST: f32 = 4.0; // Shift 倍率
 
-const POV_KEY: &str = "PhotographyRoot";
+const POV_KEY: &str = "Photography";
 const ORBIT_R: f32 = 0.10; // 球面半径（m），过小会因浮点精度抖动
 const MAX_PITCH: f32 = 89.0; // 90° 时 up 向量未定义
 // FreeLook 的 Y 轴，0 为最低轨道，1 为最高轨道
@@ -43,6 +43,8 @@ const Y_MAX: u64 = 0x134;
 const RIG_LOOK_Y: u64 = 0x14C;
 /// 连续被游戏改回的次数上限（约 16 ms 一次）
 const FIGHT_LIMIT: u32 = 90;
+/// 借用的点连续被移动的次数上限
+const STOMP_LIMIT: u32 = 15;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FSt {
@@ -105,7 +107,19 @@ pub struct FreeCam {
     /// 原地转动不可用，退回环绕模式
     no_inplace: bool,
     last: Instant,
-    pub live: Option<&'static str>,
+    pub live: Option<String>,
+    /// 当前场景的镜头，变化表示进出房间
+    place: Option<String>,
+    /// 借用点的预期位置，不符说明被游戏移动
+    expect: Option<[u8; 12]>,
+    stomps: u32,
+    /// 会被游戏移动的点，不再借用
+    bad: Vec<u64>,
+    /// 上次查找的时间
+    rig_at: Instant,
+    need_search: bool,
+    /// 已记录过不支持的镜头
+    unsupported: String,
     pub reswaps: u32,
 }
 
@@ -117,6 +131,20 @@ fn rf(h: HANDLE, a: u64) -> f32 {
     mem::read_i32(h, a).map(|v| f32::from_bits(v as u32)).unwrap_or(f32::NAN)
 }
 
+/// Behaviour.enabled
+fn is_on(h: HANDLE, native: u64) -> bool {
+    rd(h, native + 0x30).map(|x| x as u8) == Some(1)
+}
+
+/// 室外和室内镜头返回名称，拍照、钓鱼返回 None
+fn place_of(key: &str) -> Option<&str> {
+    if key == "FreeLook" || key.starts_with("Room") {
+        Some(key)
+    } else {
+        None
+    }
+}
+
 fn bytes(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
@@ -124,6 +152,16 @@ fn bytes(v: &[f32]) -> Vec<u8> {
 fn read_vec(h: HANDLE, a: u64, n: usize) -> Option<Vec<u8>> {
     let mut b = vec![0u8; n];
     if mem::read_bytes(h, a, &mut b) {
+        Some(b)
+    } else {
+        None
+    }
+}
+
+/// 点的位置（原始字节）
+fn read_point(h: HANDLE, m: u64) -> Option<[u8; 12]> {
+    let mut b = [0u8; 12];
+    if mem::read_bytes(h, entry_of(h, m)?, &mut b) {
         Some(b)
     } else {
         None
@@ -240,6 +278,13 @@ impl FreeCam {
             no_inplace: false,
             last: Instant::now(),
             live: None,
+            place: None,
+            expect: None,
+            stomps: 0,
+            bad: Vec::new(),
+            rig_at: Instant::now(),
+            need_search: false,
+            unsupported: String::new(),
             reswaps: 0,
         }
     }
@@ -248,7 +293,7 @@ impl FreeCam {
         let mut f = FreeCam::new();
         f.st = st;
         f.on = on;
-        f.live = if on { Some("FreeLookRoot") } else { None };
+        f.live = if on { Some("FreeLook".to_string()) } else { None };
         f
     }
 
@@ -279,17 +324,44 @@ impl FreeCam {
     }
 
     /// 选择一对空闲的点
-    fn pick_pair(h: HANDLE, rig: &CamRig) -> Option<Pair> {
-        rig.pairs.iter().find(|p| !Self::busy(h, p) && entry_of(h, p.follow_m).is_some() && entry_of(h, p.lookat_m).is_some()).cloned()
+    fn pick_pair(h: HANDLE, rig: &CamRig, bad: &[u64]) -> Option<Pair> {
+        rig.pairs.iter().find(|p| !bad.contains(&p.follow_m) && !Self::busy(h, p) && entry_of(h, p.follow_m).is_some() && entry_of(h, p.lookat_m).is_some()).cloned()
     }
 
     /// 所属镜头正在使用
     fn busy(h: HANDLE, p: &Pair) -> bool {
-        p.vcam.map(|n| rd(h, n + 0x30).map(|x| x as u8) == Some(1)).unwrap_or(false)
+        p.vcam.map(|n| is_on(h, n)).unwrap_or(false)
     }
 
     /// 接管当前镜头，被游戏改回时重新替换
     fn ensure_swaps(&mut self, h: HANDLE, ev: &mut Vec<Ev>) {
+        // 进出房间后先归还，下次 tick 重新接管
+        let now = self.rig.as_ref().and_then(|r| r.vcams.iter().find(|v| is_on(h, v.native)).and_then(|v| place_of(&v.key)).map(|k| k.to_string()));
+        if let Some(now) = now {
+            let moved = self.place.as_ref().map(|p| *p != now).unwrap_or(false);
+            self.place = Some(now.clone());
+            if moved && self.borrow.is_some() {
+                self.release(h);
+                ev.push(Ev::Log(format!("换了场景（现在是 {}），镜头先回到角色身上再接管。", now)));
+                return;
+            }
+        }
+        // 当前镜头未知，立即重新查找
+        if self.borrow.is_none() && self.rig_at.elapsed() > Duration::from_secs(3) {
+            if let Some(r) = &self.rig {
+                if !r.vcams.iter().any(|v| is_on(h, v.native)) {
+                    self.need_search = true;
+                }
+            }
+        }
+        // 借用的点会被游戏移动，更换
+        if self.stomps > STOMP_LIMIT {
+            if let Some(p) = self.borrow.clone() {
+                self.bad.push(p.follow_m);
+                self.release(h);
+                ev.push(Ev::Log(format!("游戏自己也在挪 {} 的点，换一对。", p.key)));
+            }
+        }
         // 借用的点被占用或销毁，更换
         let gone = self.borrow.as_ref().map(|p| Self::busy(h, p) || entry_of(h, p.follow_m).is_none()).unwrap_or(false);
         if gone {
@@ -298,7 +370,7 @@ impl FreeCam {
         }
         if let Some(rig) = self.rig.take() {
             if self.borrow.is_none() {
-                self.borrow = Self::pick_pair(h, &rig);
+                self.borrow = Self::pick_pair(h, &rig, &self.bad);
             }
             self.live = None;
             match self.borrow.clone() {
@@ -306,6 +378,15 @@ impl FreeCam {
                     for v in &rig.vcams {
                         self.take_over(h, &rig, &pair, v, ev);
                     }
+                    if self.saved.is_some() && self.expect.is_none() {
+                        self.expect = read_point(h, pair.follow_m);
+                    }
+                }
+                None if self.rig_at.elapsed() > Duration::from_secs(3) => {
+                    // 查找结果可能过期，重新查找后自动开启
+                    self.on = false;
+                    self.want_on = true;
+                    self.need_search = true;
                 }
                 None => {
                     self.on = false;
@@ -318,11 +399,10 @@ impl FreeCam {
     }
 
     fn take_over(&mut self, h: HANDLE, rig: &CamRig, pair: &Pair, v: &Vcam, ev: &mut Vec<Ev>) {
-        let enabled = rd(h, v.native + 0x30).map(|x| x as u8) == Some(1);
-        if !enabled || rd(h, v.managed + 0x10) != Some(v.native) {
+        if !is_on(h, v.native) || rd(h, v.managed + 0x10) != Some(v.native) {
             return;
         }
-        self.live = Some(v.key);
+        self.live = Some(v.key.clone());
         let f = rd(h, v.managed + 0x70).unwrap_or(0);
         let l = rd(h, v.managed + 0x88).unwrap_or(0);
         if f < 0x10000 || l < 0x10000 {
@@ -382,6 +462,7 @@ impl FreeCam {
                 }
             }
             self.at_pov = pov;
+            self.expect = None;
         }
 
         if let Some((tunes, axis)) = plan {
@@ -468,6 +549,8 @@ impl FreeCam {
         self.saved = None;
         self.live = None;
         self.fight = 0;
+        self.expect = None;
+        self.stomps = 0;
         KEYS.store(0, Ordering::Relaxed);
     }
 
@@ -503,6 +586,7 @@ impl FreeCam {
                         ev.push(Ev::Log(format!("找到镜头结构（自由视角可用，可以接管 {} 台，可以借 {} 对点）。", r.vcams.len(), r.pairs.len())));
                     }
                     self.rig = Some(r);
+                    self.rig_at = Instant::now();
                     self.st = FSt::Ready;
                     self.last_err.clear();
                     if self.want_on {
@@ -537,6 +621,10 @@ impl FreeCam {
         if auto_ok && (self.st == FSt::Idle || (self.st == FSt::NotFound && self.retry_at.map(|t| Instant::now() >= t).unwrap_or(false))) {
             self.search(&g);
         }
+        if self.need_search && self.rx.is_none() {
+            self.need_search = false;
+            self.search(&g);
+        }
         if self.on && self.st == FSt::Ready {
             if self.fight > FIGHT_LIMIT {
                 // 设置持续被改回，退回环绕模式
@@ -553,6 +641,13 @@ impl FreeCam {
                 if Instant::now() >= since + Duration::from_secs(1) {
                     self.lost_since = Some(Instant::now() + Duration::from_secs(9));
                     self.search(&g);
+                }
+                let cur = self.rig.as_ref().and_then(|r| r.all.iter().find(|(k, n)| !scene::supported(k) && is_on(g.h, *n)).map(|x| x.0.clone()));
+                if let Some(k) = cur {
+                    if k != self.unsupported {
+                        ev.push(Ev::Log(format!("当前镜头是 {}，自由视角不接管它。", k)));
+                        self.unsupported = k;
+                    }
                 }
             } else {
                 self.lost_since = None;
@@ -582,6 +677,15 @@ impl FreeCam {
         } else {
             self.fight = 0;
         }
+        if let (Some(p), Some(want)) = (&self.borrow, self.expect) {
+            match read_point(g.h, p.follow_m) {
+                Some(b) if b != want => {
+                    self.stomps += 1;
+                    self.expect = Some(b);
+                }
+                _ => self.stomps = self.stomps.saturating_sub(1),
+            }
+        }
         let k = KEYS.load(Ordering::Relaxed);
         if k == 0 || !game_in_front {
             return;
@@ -609,7 +713,10 @@ impl FreeCam {
             if let Some(e) = entry_of(g.h, m) {
                 let p = [rf(g.h, e) + mv[0], rf(g.h, e + 4) + mv[1], rf(g.h, e + 8) + mv[2]];
                 if p.iter().all(|v| v.is_finite()) {
-                    mem::write_bytes(g.h, e, &bytes(&p));
+                    let b = bytes(&p);
+                    if mem::write_bytes(g.h, e, &b) && m == pair.follow_m {
+                        self.expect = b.try_into().ok();
+                    }
                 }
             }
         }
@@ -630,6 +737,8 @@ impl FreeCam {
         if self.on {
             self.release(g.h);
             self.on = false;
+            self.place = None;
+            self.unsupported.clear();
             let note = self.fights_note();
             ev.push(Ev::Log(format!("关闭自由视角，镜头还给游戏{}。", note)));
             return ev;
@@ -660,6 +769,8 @@ impl FreeCam {
                     self.on = false;
                 }
                 self.no_inplace = false;
+                self.bad.clear();
+                self.unsupported.clear();
                 self.rig = None;
                 self.last_err.clear();
                 self.search(&g);
@@ -699,6 +810,21 @@ mod tests {
             b[0x28..0x2C].copy_from_slice(&i.to_le_bytes());
         }
         b
+    }
+
+    #[test]
+    fn takes_over_orbit_and_photo_cameras_only() {
+        for k in ["FreeLook", "RoomFreeLook10T10", "RoomFreeLook8T8", "FishFreeLook", "TpsPhotography", "Photography"] {
+            assert!(scene::supported(k), "{k}");
+        }
+        for k in ["UIBackpack", "ChatHistory", "Dialog", "Phone", "TVShopping", "GachaPage2", "HardFollow"] {
+            assert!(!scene::supported(k), "{k}");
+        }
+        // 拍照和钓鱼不算切换场景
+        assert_ne!(place_of("FreeLook"), place_of("RoomFreeLook10T10"));
+        assert!(place_of("TpsPhotography").is_none() && place_of("FishFreeLook").is_none());
+        // 室外镜头最后借用
+        assert!(scene::pair_rank("FreeLook") > scene::pair_rank("Photography"));
     }
 
     #[test]

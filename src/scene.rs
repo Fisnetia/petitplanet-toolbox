@@ -536,7 +536,7 @@ pub fn cstr(h: HANDLE, p: u64) -> Option<String> {
 
 /// Cinemachine 虚拟摄像机
 pub struct Vcam {
-    pub key: &'static str,
+    pub key: String,
     pub native: u64,
     pub managed: u64,
     pub rigs: Vec<u64>,
@@ -643,6 +643,13 @@ pub struct CamRig {
     pub vcams: Vec<Vcam>,
     /// 按使用频率从低到高
     pub pairs: Vec<Pair>,
+    /// 所有虚拟摄像机：(名称, 引擎组件)
+    pub all: Vec<(String, u64)>,
+}
+
+/// 可接管的镜头：环绕镜头和两种拍照镜头，不含界面镜头
+pub fn supported(key: &str) -> bool {
+    key.contains("FreeLook") || key == "TpsPhotography" || key == "Photography"
 }
 
 /// 镜头的跟随点和注视点（C# Transform），镜头空闲时游戏不会修改
@@ -664,6 +671,8 @@ pub fn pair_rank(key: &str) -> usize {
     match key {
         "TpsPhotography" => 100,
         "Photography" => 101,
+        // 室外镜头，仅在室内时空闲
+        "FreeLook" => 102,
         _ => ORDER.iter().position(|k| *k == key).unwrap_or(50),
     }
 }
@@ -714,8 +723,8 @@ pub fn camera_rig(pid: u32, base: u64, size: u64) -> Result<CamRig, String> {
             let have = || if keys.is_empty() { "没有任何镜头".to_string() } else { format!("现有镜头：{}", keys.join("、")) };
             let cam_go = find("MainCamera(Clone)").ok_or_else(|| format!("没有主摄像机，可能还没进游戏（{}）", have()))?;
             let mut vcams = Vec::new();
-            for key in ["FreeLookRoot", "TpsPhotographyRoot", "PhotographyRoot"] {
-                let prefix = format!("CameraRoot/{}/", key);
+            for key in keys.iter().copied().filter(|k| supported(k)) {
+                let prefix = format!("CameraRoot/{}Root/", key);
                 let (go, path) = match st.gos.iter().find(|(_, g)| g.path.starts_with(&prefix) && g.path.matches('/').count() == 2 && g.path.rsplit('/').next().unwrap_or("").starts_with("Cam")) {
                     Some((&a, g)) => (a, g.path.clone()),
                     None => continue,
@@ -747,16 +756,16 @@ pub fn camera_rig(pid: u32, base: u64, size: u64) -> Result<CamRig, String> {
                     note += "没找到轨道数据；";
                 }
                 let pov_body = if rigs.is_empty() { find(&format!("{}/cm", path)).and_then(|cm| rig_parts_of(h, cm).1) } else { None };
-                vcams.push(Vcam { key, native, managed, rigs, orbits, rig_parts, pov_body, note });
+                vcams.push(Vcam { key: key.to_string(), native, managed, rigs, orbits, rig_parts, pov_body, note });
             }
             if vcams.is_empty() {
                 return Err(format!("没有可以接管的镜头，可能还没进游戏（{}）", have()));
             }
-            // 室外镜头的点每帧被游戏修改，不可借用
+            // 正在使用的镜头在借用时排除
             let (mut pairs, mut skipped) = (Vec::new(), Vec::new());
             let root_ok = find("CameraRoot").map(|g| is_identity(h, g)).unwrap_or(false);
             if root_ok {
-                for key in keys.iter().filter(|k| **k != "FreeLook") {
+                for key in keys.iter() {
                     let dir = format!("CameraRoot/{}Root", key);
                     let wrap = |name: &str| find(&format!("{}/{}{}", dir, key, name)).and_then(|g| go_components(h, g).first().copied()).and_then(|n| managed_of(h, n));
                     if let (Some(rg), Some(follow_m), Some(lookat_m)) = (find(&dir), wrap("Follow"), wrap("LookAt")) {
@@ -774,7 +783,15 @@ pub fn camera_rig(pid: u32, base: u64, size: u64) -> Result<CamRig, String> {
                 let why = if !root_ok { "镜头根对象不在原点".to_string() } else if !skipped.is_empty() { format!("{} 不在原点", skipped.join("、")) } else { "都还没创建".to_string() };
                 return Err(format!("没有可以借的点：{}（{}）", why, have()));
             }
-            Ok(CamRig { cam_go, vcams, pairs })
+            let all = keys
+                .iter()
+                .filter_map(|key| {
+                    let prefix = format!("CameraRoot/{}Root/Cam", key);
+                    let go = by_path.iter().find(|(p, _)| p.starts_with(&prefix) && p.matches('/').count() == 2).map(|(_, &g)| g)?;
+                    Some((key.to_string(), *go_components(h, go).get(1)?))
+                })
+                .collect();
+            Ok(CamRig { cam_go, vcams, pairs, all })
         })();
         CloseHandle(h);
         r
