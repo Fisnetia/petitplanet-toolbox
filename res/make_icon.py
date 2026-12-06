@@ -8,55 +8,64 @@ import io
 import struct
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
 HERE = Path(__file__).resolve().parent
 SIZES = (16, 20, 24, 32, 40, 48, 64, 256)
 OUTLINE = (58, 101, 173)
 
 
-def largest_piece(im):
-    """只保留最大的一块，裁成正方形。"""
+def cut_out(im):
+    """去除杂点，裁成正方形，四周留 1%。"""
     mask = im.getchannel("A").point(lambda v: 255 if v > 60 else 0)
-    best, best_n = None, 0
+    pieces = []
     px = mask.load()
-    for y in range(0, im.height, 8):
-        for x in range(0, im.width, 8):
+    for y in range(0, im.height, 4):
+        for x in range(0, im.width, 4):
             if px[x, y] == 255:
-                before = mask.histogram()[128]
                 ImageDraw.floodfill(mask, (x, y), 128)
-                n = mask.histogram()[128] - before
                 piece = mask.point(lambda v: 255 if v == 128 else 0)
+                pieces.append((piece.histogram()[255], piece))
                 mask = mask.point(lambda v: 0 if v == 128 else v)
                 px = mask.load()
-                if n > best_n:
-                    best, best_n = piece, n
+    biggest = max(n for n, _ in pieces)
+    keep = Image.new("L", im.size, 0)
+    for n, piece in pieces:
+        if n > biggest * 0.001:
+            keep = ImageChops.lighter(keep, piece)
+    box = keep.getbbox()
     # 保留抗锯齿边缘
-    keep = best.filter(ImageFilter.MaxFilter(7))
-    alpha = Image.composite(im.getchannel("A"), Image.new("L", im.size, 0), keep)
-    alpha = alpha.point(lambda v: 255 if v >= 250 else v)
+    alpha = Image.composite(im.getchannel("A"), Image.new("L", im.size, 0), keep.filter(ImageFilter.MaxFilter(7)))
     im = im.copy()
-    im.putalpha(alpha)
-    im = im.crop(best.getbbox())
-    side = round(max(im.size) * 1.03)
-    out = Image.new("RGBA", (side, side), (0, 0, 0, 0))
-    out.paste(im, ((side - im.width) // 2, (side - im.height) // 2))
-    return out.resize((768, 768), Image.LANCZOS)
+    im.putalpha(alpha.point(lambda v: 255 if v >= 250 else v))
+    side = round(max(box[2] - box[0], box[3] - box[1]) * 1.02)
+    x, y = (box[0] + box[2] - side) // 2, (box[1] + box[3] - side) // 2
+    return im.crop((x, y, x + side, y + side)).resize((768, 768), Image.LANCZOS)
 
 
 def at(src, n):
     if n >= 48:
         return src.resize((n, n), Image.LANCZOS)
-    # 小尺寸下描边不足一像素，沿轮廓补 0.9 像素
+    # 小尺寸下描边不足一像素，沿轮廓补 0.9 像素；动作线单独提高不透明度
     k = 16
     big = src.resize((n * k, n * k), Image.LANCZOS)
-    inner = big.getchannel("A").point(lambda v: 255 if v > 127 else 0)
+    body = big.getchannel("A").point(lambda v: 255 if v > 127 else 0)
+    ImageDraw.floodfill(body, (n * k // 2, n * k // 2), 128)
+    body = body.point(lambda v: 255 if v == 128 else 0)
+    inner = body
     for _ in range(round(0.9 * k)):
         inner = inner.filter(ImageFilter.MinFilter(3))
     inner = inner.filter(ImageFilter.GaussianBlur(k * 0.45)).point(lambda v: 255 if v > 140 else 0)
     line = Image.new("RGBA", big.size, OUTLINE + (255,))
     line.putalpha(big.getchannel("A"))
-    return Image.composite(big, line, inner).resize((n, n), Image.BOX)
+    out = Image.composite(line, big, ImageChops.subtract(body, inner))
+    near = body.filter(ImageFilter.MaxFilter(5))
+    marks = big.copy()
+    marks.putalpha(ImageChops.subtract(big.getchannel("A"), near))
+    out.putalpha(ImageChops.darker(big.getchannel("A"), near))
+    marks, out = marks.resize((n, n), Image.BOX), out.resize((n, n), Image.BOX)
+    marks.putalpha(marks.getchannel("A").point(lambda v: min(255, round(v * 1.8)) if v > 40 else 0))
+    return Image.alpha_composite(marks, out)
 
 
 def bmp_entry(im):
@@ -105,7 +114,7 @@ p.add_argument("--import", dest="source")
 p.add_argument("--preview")
 a = p.parse_args()
 if a.source:
-    largest_piece(Image.open(a.source).convert("RGBA")).save(HERE / "icon.png", optimize=True)
+    cut_out(Image.open(a.source).convert("RGBA")).save(HERE / "icon.png", optimize=True)
 src = Image.open(HERE / "icon.png").convert("RGBA")
 write_ico(src, HERE / "app.ico")
 if a.preview:
