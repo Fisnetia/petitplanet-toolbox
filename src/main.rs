@@ -6,6 +6,8 @@ mod fov;
 mod freecam;
 mod gdip;
 mod mem;
+mod pad;
+mod padmode;
 mod scene;
 mod ui;
 mod uicam;
@@ -42,6 +44,11 @@ fn main() {
             _ => {}
         }
         std::thread::sleep(std::time::Duration::from_secs(8));
+        return;
+    }
+    // 调试：检测手柄模式，参数为输出文件和秒数
+    if args.first().map(|a| a == "--pad-test").unwrap_or(false) {
+        pad::run(args.get(1).map(|s| s.as_str()).unwrap_or("pad-test.txt"), args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0));
         return;
     }
     // 调试：读取对象表并记录耗时

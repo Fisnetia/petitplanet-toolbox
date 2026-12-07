@@ -3,6 +3,7 @@ use crate::engine::{fps_text, Engine, Level, St, PRESETS};
 use crate::gdip::{Align, Font, Gfx};
 use crate::fov;
 use crate::freecam::{FSt, FreeCam, KEYS, K_BACK, K_DOWN, K_FAR, K_FWD, K_LEFT, K_NEAR, K_RIGHT, K_UP};
+use crate::padmode::{self, PadMode};
 use crate::uicam::{CamSt, Ev, UiCam};
 use std::sync::atomic::{AtomicBool, Ordering};
 use crate::uiparts::{PSt, UiParts, GO_VT_RVA, PARTS};
@@ -10,7 +11,7 @@ use crate::util::{copy_wstr, w};
 use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey, MOD_NOREPEAT, VK_DOWN, VK_END, VK_F10, VK_F9, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RIGHT, VK_UP,
+    RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey, MOD_NOREPEAT, VK_DOWN, VK_END, VK_F10, VK_F8, VK_F9, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RIGHT, VK_UP,
 };
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
@@ -47,10 +48,13 @@ const WM_DWMCOLORCHANGED: u32 = 0x0320;
 const TIMER_ID: usize = 1;
 const HOTKEY_ID: i32 = 1;
 const HOTKEY_FC: i32 = 2;
+const HOTKEY_PAD: i32 = 4;
+/// 仅在切换手柄模式时启用
+const PAD_TIMER: usize = 5;
 const FAST_TIMER: usize = 3;
 const LOGICAL_W: f32 = 380.0;
 const LOGICAL_H: f32 = 548.0;
-const TABS: [&str; 3] = ["帧率", "拍照", "镜头"];
+const TABS: [&str; 4] = ["帧率", "拍照", "镜头", "手柄"];
 const STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
 
 #[derive(Clone, Copy)]
@@ -256,6 +260,7 @@ enum Hit {
     FcRescan,
     Fov,
     FovBar,
+    Pad,
     Part(usize),
     CamRescan,
     Log,
@@ -288,6 +293,8 @@ pub struct App {
     cam: UiCam,
     parts: UiParts,
     fc: FreeCam,
+    pad: PadMode,
+    pad_timer: bool,
     kb_hook: HHOOK,
     fast_on: bool,
     hotkey_on: bool,
@@ -351,6 +358,8 @@ impl App {
             cam: UiCam::new(),
             parts: UiParts::new(want),
             fc,
+            pad: PadMode::new(),
+            pad_timer: false,
             kb_hook: null_mut(),
             fast_on: false,
             hotkey_on: false,
@@ -365,11 +374,11 @@ impl App {
         let flash = matches!(&self.flash, Some((_, at)) if at.elapsed().as_secs() < 5);
         let c = &self.cam;
         format!(
-            "{:?}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{:?}|{}|{}|{}|{:?}|{}|{:?}|{}",
+            "{:?}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{:?}|{}|{}|{}|{:?}|{}|{:?}|{}|{:?}|{}",
             e.state, e.status, e.live, e.rewrites, e.hint, e.cfg.fps, e.keep, e.pid, e.adapted, e.trusted,
             e.game_value, e.cfg.offset, flash, self.tab, c.st, c.hidden, c.want_hidden,
             c.resets, self.parts.st, self.parts.want, self.parts.applied, self.parts.found, self.fc.st, self.fc.on, self.fc.live,
-            self.fov_text().0
+            self.fov_text().0, self.pad.st, self.pad.mode
         )
     }
 
@@ -473,6 +482,7 @@ impl App {
         add(MF_STRING, 1003, "重新查找帧率地址");
         add(MF_STRING | if self.cam.hidden { MF_CHECKED } else { MF_UNCHECKED }, 1006, "隐藏全部界面\tF10");
         add(MF_STRING | if self.fc.on { MF_CHECKED } else { MF_UNCHECKED }, 1007, "自由视角\tF9");
+        add(MF_STRING | if self.pad.st == padmode::St::On { MF_CHECKED } else { MF_UNCHECKED }, 1008, "手柄模式\tF8");
         add(MF_STRING, 1004, "打开日志");
         add(MF_SEPARATOR, 0, "");
         add(MF_STRING, 1005, "退出");
@@ -540,6 +550,9 @@ impl App {
         let ev = self.fc.restore(self.eng.game_ref());
         self.handle_events(ev, false);
         self.sync_fast(false);
+        KillTimer(self.hwnd, PAD_TIMER);
+        let ev = self.pad.restore(self.eng.game_ref());
+        self.handle_events(ev, false);
         let ev = self.parts.restore_all(self.eng.game_ref());
         self.handle_events(ev, false);
         let ev = self.cam.restore(self.eng.game_ref());
@@ -591,6 +604,9 @@ impl App {
         self.sync_fast(want_fast);
         let ev = self.parts.tick(g, go_vt, self.eng.game_loaded());
         self.handle_events(ev, false);
+        let ev = self.pad.tick(g, self.eng.game_loaded());
+        self.handle_events(ev, false);
+        self.sync_pad_timer();
         self.update_hotkey();
         let tip = self.tip_text();
         if tip != self.tip {
@@ -635,20 +651,18 @@ impl App {
         if on == self.hotkey_on {
             return;
         }
+        let keys = [(HOTKEY_ID, VK_F10, "F10"), (HOTKEY_FC, VK_F9, "F9"), (HOTKEY_PAD, VK_F8, "F8")];
         if on {
-            let f10 = RegisterHotKey(self.hwnd, HOTKEY_ID, MOD_NOREPEAT, VK_F10 as u32) != 0;
-            let f9 = RegisterHotKey(self.hwnd, HOTKEY_FC, MOD_NOREPEAT, VK_F9 as u32) != 0;
+            let taken: Vec<&str> = keys.iter().filter(|k| RegisterHotKey(self.hwnd, k.0, MOD_NOREPEAT, k.1 as u32) == 0).map(|k| k.2).collect();
             self.hotkey_on = true;
-            if (!f10 || !f9) && !self.hotkey_warned {
+            if !taken.is_empty() && !self.hotkey_warned {
                 self.hotkey_warned = true;
-                self.eng.log_line(&format!(
-                    "{}被别的程序占用了，这个快捷键用不了（面板和托盘菜单里的开关还能用）。",
-                    if !f10 && !f9 { "F10 和 F9 " } else if !f10 { "F10 " } else { "F9 " }
-                ));
+                self.eng.log_line(&format!("{} 被别的程序占用了，用不了这个快捷键（面板和托盘菜单里的开关还能用）。", taken.join("、")));
             }
         } else {
-            UnregisterHotKey(self.hwnd, HOTKEY_ID);
-            UnregisterHotKey(self.hwnd, HOTKEY_FC);
+            for k in keys {
+                UnregisterHotKey(self.hwnd, k.0);
+            }
             self.hotkey_on = false;
         }
     }
@@ -690,6 +704,25 @@ impl App {
         let want_fast = self.fc.wants_timer();
         self.sync_fast(want_fast);
         self.invalidate();
+    }
+
+    unsafe fn toggle_pad(&mut self, from_hotkey: bool) {
+        let ev = self.pad.toggle(self.eng.game_ref());
+        self.handle_events(ev, from_hotkey);
+        self.sync_pad_timer();
+        self.invalidate();
+    }
+
+    unsafe fn sync_pad_timer(&mut self) {
+        let on = self.pad.wants_timer();
+        if on != self.pad_timer {
+            self.pad_timer = on;
+            if on {
+                SetTimer(self.hwnd, PAD_TIMER, 15, None);
+            } else {
+                KillTimer(self.hwnd, PAD_TIMER);
+            }
+        }
     }
 
     unsafe fn set_fov(&mut self, on: bool, val: i32) {
@@ -745,6 +778,7 @@ impl App {
                 let on = !self.fc.fov.set_on && self.fc.fov.zoom.is_none();
                 self.set_fov(on, self.eng.cfg.fov);
             }
+            Hit::Pad => self.toggle_pad(false),
             // 在鼠标按下和拖动时处理
             Hit::FovBar => {}
             Hit::Part(i) => {
@@ -785,6 +819,14 @@ impl App {
                 if wp == FAST_TIMER {
                     let in_front = GAME_FG.load(Ordering::Relaxed);
                     self.fc.move_tick(self.eng.game_ref(), in_front);
+                } else if wp == PAD_TIMER {
+                    let before = self.pad.st;
+                    let ev = self.pad.fast_tick(self.eng.game_ref());
+                    self.handle_events(ev, false);
+                    self.sync_pad_timer();
+                    if self.pad.st != before {
+                        self.invalidate();
+                    }
                 } else {
                     self.on_timer();
                 }
@@ -795,6 +837,8 @@ impl App {
                     self.toggle_ui(true);
                 } else if wp as i32 == HOTKEY_FC {
                     self.toggle_fc(true);
+                } else if wp as i32 == HOTKEY_PAD {
+                    self.toggle_pad(true);
                 }
                 Some(0)
             }
@@ -917,6 +961,7 @@ impl App {
                     1005 => self.exit(),
                     1006 => self.toggle_ui(false),
                     1007 => self.toggle_fc(false),
+                    1008 => self.toggle_pad(false),
                     _ => {}
                 }
                 Some(0)
@@ -1027,16 +1072,20 @@ impl App {
         if self.tab == 2 {
             self.draw_cam(g, &mut hits, pad, cw, top);
         }
+        if self.tab == 3 {
+            self.draw_pad(g, &mut hits, pad, cw, top);
+        }
 
         // 按钮
         let (yb, hb) = (px(476.0), px(32.0));
         let ctx = match self.tab {
-            0 => (Hit::Rescan, "重新查找地址"),
-            1 => (Hit::CamRescan, "重新查找界面"),
-            _ => (Hit::FcRescan, "重新查找镜头"),
+            0 => Some((Hit::Rescan, "重新查找地址")),
+            1 => Some((Hit::CamRescan, "重新查找界面")),
+            2 => Some((Hit::FcRescan, "重新查找镜头")),
+            _ => None,
         };
         let mut bx = pad;
-        for (hit, label) in [ctx, (Hit::Log, "打开日志")] {
+        for (hit, label) in ctx.into_iter().chain([(Hit::Log, "打开日志")]) {
             let bw = g.measure(label, &f.btn) + px(22.0);
             button(g, &t, &f.btn, label, bx, yb, bw, hb, hover == Some(hit), px(5.0));
             hits.push((hit, [bx, yb, bw, hb]));
@@ -1266,6 +1315,35 @@ impl App {
         info_card(g, &t, f, pad, iy, cw, s, 32.0, &rows);
     }
 
+    fn draw_pad(&self, g: &Gfx, hits: &mut Vec<(Hit, [f32; 4])>, pad: f32, cw: f32, top: f32) {
+        use padmode::St as P;
+        let s = self.scale();
+        let px = |v: f32| v * s;
+        let t = self.theme;
+        let f = &self.fonts;
+        let c = &self.pad;
+
+        let (ay, ah) = (top, px(76.0));
+        card(g, &t, pad, ay, cw, ah, if self.hover == Some(Hit::Pad) { t.card_hover } else { t.card }, px(8.0));
+        g.text("手柄模式", &f.body, t.text, pad + px(16.0), ay + px(14.0), px(220.0), px(24.0), Align::Near);
+        let (sub, sc) = match c.st {
+            P::On => ("已开启 · 快捷键 F8", t.green),
+            P::Arming => ("在游戏中按手柄任意键", t.blue),
+            P::Returning => ("正在切回键鼠", t.blue),
+            P::Unsupported => ("不可用，原因见日志", t.amber),
+            P::Off | P::NoGame => ("快捷键 F8", t.sub),
+        };
+        g.text(sub, &f.small, sc, pad + px(16.0), ay + px(40.0), cw - px(90.0), px(22.0), Align::Near);
+        toggle_switch(g, &t, pad + cw - px(56.0), ay + (ah - px(20.0)) / 2.0, matches!(c.st, P::On | P::Arming), s);
+        hits.push((Hit::Pad, [pad, ay, cw, ah]));
+
+        let rows: [(&str, String, &Font); 2] = [
+            ("当前模式", if matches!(c.st, P::NoGame | P::Unsupported) { "—".to_string() } else { padmode::mode_name(c.mode).to_string() }, &f.val),
+            ("说明", "实验功能，使用游戏未开放的手柄界面".to_string(), &f.val),
+        ];
+        info_card(g, &t, f, pad, ay + ah + px(12.0), cw, s, 36.0, &rows);
+    }
+
     /// 状态文字和颜色
     fn fov_text(&self) -> (String, u32) {
         let (v, t) = (&self.fc.fov, &self.theme);
@@ -1491,6 +1569,15 @@ pub fn snapshot(args: &[String]) {
             if kind == "cam-zoom" {
                 a.fc.fov.zoom = Some(22.6);
             }
+        }
+        if kind.starts_with("pad") {
+            a.tab = 3;
+            a.pad = PadMode::demo(match kind {
+                "pad-on" => padmode::St::On,
+                "pad-arm" => padmode::St::Arming,
+                "pad-none" => padmode::St::Unsupported,
+                _ => padmode::St::Off,
+            });
         }
         if kind.starts_with("photo") {
             a.tab = 1;
