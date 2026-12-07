@@ -171,6 +171,75 @@ fn step(st: St, v: View, settling: bool) -> (St, Vec<Do>) {
     }
 }
 
+impl Addrs {
+    /// 重新登录后对象可能重建，失效时返回 None
+    fn view(&self, h: HANDLE) -> Option<View> {
+        if (0..3).any(|t| mem::read_i32(h, self.modes[t] + 0x18) != Some(t as i32)) || q(h, self.im + IM_PAD) != self.modes[PAD as usize] {
+            return None;
+        }
+        let f = q(h, self.im + IM_FRONT);
+        let front = self.modes.iter().position(|&m| m == f)? as i32;
+        let mut auto = [0u8];
+        if !mem::read_bytes(h, self.gm + GM_AUTO, &mut auto) || auto[0] > 1 {
+            return None;
+        }
+        Some(View { mode: mem::read_i32(h, self.im + IM_TYPE)?, auto: auto[0] == 1, front })
+    }
+
+    fn apply(&self, h: HANDLE, d: &[Do]) {
+        for x in d {
+            match *x {
+                Do::Auto(on) => mem::write_bytes(h, self.gm + GM_AUTO, &[on as u8]),
+                Do::Front(m) => mem::write_bytes(h, self.im + IM_FRONT, &self.modes[m as usize].to_le_bytes()),
+            };
+        }
+    }
+}
+
+/// 退出时未切回键鼠，在后台等待切换完成后还原
+pub struct Linger {
+    pid: u32,
+    at: Addrs,
+}
+
+#[derive(PartialEq, Debug)]
+enum End {
+    Wait,
+    Undo,
+    /// 已被还原或对象失效
+    Gone,
+}
+
+fn linger_step(v: Option<View>) -> End {
+    match v {
+        None => End::Gone,
+        Some(v) if !v.auto && v.front == TOUCH => End::Gone,
+        Some(v) if v.mode != PAD => End::Undo,
+        Some(_) => End::Wait,
+    }
+}
+
+impl Linger {
+    pub fn wait(self) {
+        let h = mem::open_game(self.pid);
+        if h.is_null() {
+            return;
+        }
+        loop {
+            match linger_step(self.at.view(h)) {
+                End::Wait => std::thread::sleep(Duration::from_millis(50)),
+                End::Undo => {
+                    self.at.apply(h, &UNDO);
+                    crate::util::Logger::new(&crate::util::exe_dir()).write("已切回键鼠，手柄模式的改动已还原。");
+                    break;
+                }
+                End::Gone => break,
+            }
+        }
+        mem::close(h);
+    }
+}
+
 /// 还原所有修改
 const UNDO: [Do; 2] = [Do::Auto(false), Do::Front(TOUCH)];
 
@@ -196,29 +265,13 @@ impl PadMode {
         p
     }
 
-    /// 重新登录后对象可能重建，失效时返回 None
     fn view(&self, h: HANDLE) -> Option<View> {
-        let a = self.at.as_ref()?;
-        if (0..3).any(|t| mem::read_i32(h, a.modes[t] + 0x18) != Some(t as i32)) || q(h, a.im + IM_PAD) != a.modes[PAD as usize] {
-            return None;
-        }
-        let f = q(h, a.im + IM_FRONT);
-        let front = a.modes.iter().position(|&m| m == f)? as i32;
-        let mut auto = [0u8];
-        if !mem::read_bytes(h, a.gm + GM_AUTO, &mut auto) || auto[0] > 1 {
-            return None;
-        }
-        Some(View { mode: mem::read_i32(h, a.im + IM_TYPE)?, auto: auto[0] == 1, front })
+        self.at.as_ref()?.view(h)
     }
 
     fn apply(&self, h: HANDLE, d: &[Do]) {
         if let Some(a) = &self.at {
-            for x in d {
-                match *x {
-                    Do::Auto(on) => mem::write_bytes(h, a.gm + GM_AUTO, &[on as u8]),
-                    Do::Front(m) => mem::write_bytes(h, a.im + IM_FRONT, &a.modes[m as usize].to_le_bytes()),
-                };
-            }
+            a.apply(h, d);
         }
     }
 
@@ -373,14 +426,22 @@ impl PadMode {
                     std::thread::sleep(Duration::from_millis(15));
                 }
                 if self.st == St::Returning {
-                    // 游戏在后台时收不到输入，保留修改，收到键鼠输入后切回
-                    // 下次启动时还原（见 find）
-                    ev.push(Ev::Log("退出：还没切回键鼠，回到游戏移动鼠标后会自动切换。".to_string()));
+                    // 游戏在后台时收不到输入，由 Linger 继续等待
+                    ev.push(Ev::Log("退出：还没切回键鼠，回到游戏移动鼠标后切换并还原。".to_string()));
                 }
             }
             _ => {}
         }
         ev
+    }
+
+    /// 未切回键鼠时返回 Linger
+    pub fn linger(&mut self) -> Option<Linger> {
+        if self.st == St::Returning {
+            self.at.take().map(|at| Linger { pid: self.pid, at })
+        } else {
+            None
+        }
     }
 
     pub fn wants_timer(&self) -> bool {
@@ -572,6 +633,29 @@ mod tests {
         st = g.tool(st, false);
         assert_eq!(st, St::Off);
         assert!(g.clean());
+    }
+
+    #[test]
+    fn leaves_nothing_behind_after_exit() {
+        // 退出时的残留状态
+        let mut g = Game::new();
+        (g.mode, g.kbm, g.auto, g.front) = (PAD, false, true, KBM);
+        let look = |g: &Game| linger_step(Some(View { mode: g.mode, auto: g.auto, front: g.front }));
+        for _ in 0..100 {
+            g.frame();
+            assert_eq!(look(&g), End::Wait);
+        }
+        // 恢复键鼠输入
+        g.kbm = true;
+        g.frame();
+        assert_eq!(look(&g), End::Undo);
+        (g.auto, g.front) = (false, TOUCH);
+        assert_eq!(look(&g), End::Gone);
+        // 还原后不再响应手柄
+        (g.kbm, g.pad) = (false, true);
+        (0..100).for_each(|_| g.frame());
+        assert_eq!(g.mode, KBM);
+        assert_eq!(linger_step(None), End::Gone);
     }
 
     #[test]

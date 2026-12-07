@@ -1479,7 +1479,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     DefWindowProcW(hwnd, msg, wp, lp)
 }
 
-pub fn run(resident: bool) {
+pub fn run(resident: bool) -> Option<padmode::Linger> {
     unsafe {
         // 不加载输入法，减少内存占用
         windows_sys::Win32::UI::Input::Ime::ImmDisableTextFrameService(u32::MAX);
@@ -1546,7 +1546,8 @@ pub fn run(resident: bool) {
         }
         let p = APP;
         APP = null_mut();
-        drop(Box::from_raw(p));
+        let mut a = Box::from_raw(p);
+        a.pad.linger()
     }
 }
 

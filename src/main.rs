@@ -889,7 +889,11 @@ fn main() {
             return;
         }
 
-        ui::run(resident);
+        let left = ui::run(resident);
+        // 先释放互斥量，等待期间允许重新启动
         CloseHandle(mutex);
+        if let Some(l) = left {
+            l.wait();
+        }
     }
 }
