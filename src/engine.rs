@@ -25,6 +25,8 @@ pub struct Config {
     pub hash: String,
     /// 位掩码，顺序同 uiparts::PARTS
     pub hide_parts: u32,
+    pub fov_on: bool,
+    pub fov: i32,
     path: Option<PathBuf>,
 }
 
@@ -51,7 +53,7 @@ fn json_num(s: &str, key: &str) -> Option<i64> {
 
 impl Config {
     pub fn memory() -> Config {
-        Config { fps: 120, offset: DEFAULT_OFFSET, hash: DEFAULT_HASH.to_string(), hide_parts: 0, path: None }
+        Config { fps: 120, offset: DEFAULT_OFFSET, hash: DEFAULT_HASH.to_string(), hide_parts: 0, fov_on: false, fov: 45, path: None }
     }
 
     pub fn load(dir: &Path) -> Config {
@@ -78,6 +80,12 @@ impl Config {
                 if let Some(v) = json_num(s, "HideParts") {
                     c.hide_parts = (v as u32) & 0b11111;
                 }
+                if let Some(v) = json_num(s, "Fov") {
+                    if (crate::fov::MIN as i64..=crate::fov::MAX as i64).contains(&v) {
+                        c.fov = v as i32;
+                    }
+                }
+                c.fov_on = json_num(s, "FovOn") == Some(1);
             }
             Err(_) => c.save(),
         }
@@ -87,8 +95,8 @@ impl Config {
     pub fn save(&self) {
         if let Some(p) = &self.path {
             let s = format!(
-                "{{\r\n  \"Fps\": {},\r\n  \"Offset\": \"0x{:X}\",\r\n  \"UnityPlayerSha256\": \"{}\",\r\n  \"HideParts\": {}\r\n}}\r\n",
-                self.fps, self.offset, self.hash, self.hide_parts
+                "{{\r\n  \"Fps\": {},\r\n  \"Offset\": \"0x{:X}\",\r\n  \"UnityPlayerSha256\": \"{}\",\r\n  \"HideParts\": {},\r\n  \"FovOn\": {},\r\n  \"Fov\": {}\r\n}}\r\n",
+                self.fps, self.offset, self.hash, self.hide_parts, self.fov_on as i32, self.fov
             );
             let mut bytes = vec![0xEF, 0xBB, 0xBF];
             bytes.extend_from_slice(s.as_bytes());

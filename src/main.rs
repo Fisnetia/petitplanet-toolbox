@@ -2,6 +2,7 @@
 #![windows_subsystem = "windows"]
 
 mod engine;
+mod fov;
 mod freecam;
 mod gdip;
 mod mem;

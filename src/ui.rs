@@ -1,7 +1,8 @@
 // 窗口、托盘和面板绘制
 use crate::engine::{fps_text, Engine, Level, St, PRESETS};
 use crate::gdip::{Align, Font, Gfx};
-use crate::freecam::{FSt, FreeCam, KEYS, K_BACK, K_DOWN, K_FWD, K_LEFT, K_RIGHT, K_UP};
+use crate::fov;
+use crate::freecam::{FSt, FreeCam, KEYS, K_BACK, K_DOWN, K_FAR, K_FWD, K_LEFT, K_NEAR, K_RIGHT, K_UP};
 use crate::uicam::{CamSt, Ev, UiCam};
 use std::sync::atomic::{AtomicBool, Ordering};
 use crate::uiparts::{PSt, UiParts, GO_VT_RVA, PARTS};
@@ -9,7 +10,7 @@ use crate::util::{copy_wstr, w};
 use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT, VK_DOWN, VK_F10, VK_F9, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RIGHT, VK_UP,
+    RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey, MOD_NOREPEAT, VK_DOWN, VK_END, VK_F10, VK_F9, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RIGHT, VK_UP,
 };
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
@@ -253,6 +254,8 @@ enum Hit {
     HideUi,
     FreeCam,
     FcRescan,
+    Fov,
+    FovBar,
     Part(usize),
     CamRescan,
     Log,
@@ -269,6 +272,8 @@ pub struct App {
     hits: Vec<(Hit, [f32; 4])>,
     hover: Option<Hit>,
     tracking: bool,
+    /// 正在拖动视野滑块
+    drag: bool,
     big_icon: HICON,
     tray_icon: HICON,
     tip: String,
@@ -319,6 +324,8 @@ fn xy(lp: LPARAM) -> (f32, f32) {
 impl App {
     fn make(hwnd: HWND, hinst: HINSTANCE, eng: Engine, theme: Theme, dpi: u32) -> App {
         let want = eng.cfg.hide_parts;
+        let mut fc = FreeCam::new();
+        (fc.fov.set_on, fc.fov.set_val) = (eng.cfg.fov_on, eng.cfg.fov);
         App {
             hwnd,
             hinst,
@@ -329,6 +336,7 @@ impl App {
             hits: Vec::new(),
             hover: None,
             tracking: false,
+            drag: false,
             big_icon: null_mut(),
             tray_icon: null_mut(),
             tip: String::new(),
@@ -342,7 +350,7 @@ impl App {
             tab: 0,
             cam: UiCam::new(),
             parts: UiParts::new(want),
-            fc: FreeCam::new(),
+            fc,
             kb_hook: null_mut(),
             fast_on: false,
             hotkey_on: false,
@@ -357,10 +365,11 @@ impl App {
         let flash = matches!(&self.flash, Some((_, at)) if at.elapsed().as_secs() < 5);
         let c = &self.cam;
         format!(
-            "{:?}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{:?}|{}|{}|{}|{:?}|{}|{:?}",
+            "{:?}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{:?}|{}|{}|{}|{:?}|{}|{:?}|{}",
             e.state, e.status, e.live, e.rewrites, e.hint, e.cfg.fps, e.keep, e.pid, e.adapted, e.trusted,
             e.game_value, e.cfg.offset, flash, self.tab, c.st, c.hidden, c.want_hidden,
-            c.resets, self.parts.st, self.parts.want, self.parts.applied, self.parts.found, self.fc.st, self.fc.on, self.fc.live
+            c.resets, self.parts.st, self.parts.want, self.parts.applied, self.parts.found, self.fc.st, self.fc.on, self.fc.live,
+            self.fov_text().0
         )
     }
 
@@ -683,6 +692,40 @@ impl App {
         self.invalidate();
     }
 
+    unsafe fn set_fov(&mut self, on: bool, val: i32) {
+        self.eng.cfg.fov_on = on;
+        self.eng.cfg.fov = val;
+        if !self.drag {
+            self.eng.cfg.save();
+        }
+        let ev = self.fc.set_fov(on, val, self.eng.game_ref());
+        self.handle_events(ev, false);
+        self.invalidate();
+    }
+
+    /// 松开鼠标时才保存设置
+    unsafe fn drag_fov(&mut self, x: f32) {
+        let bar = match self.hits.iter().find(|(h, _)| *h == Hit::FovBar) {
+            Some((_, r)) => *r,
+            None => return,
+        };
+        let (x0, w) = fov_track(bar, self.scale());
+        let v = fov_at((x - x0) / w);
+        let f = &self.fc.fov;
+        if !f.set_on || f.zoom.is_some() || f.set_val != v {
+            self.set_fov(true, v);
+        }
+    }
+
+    unsafe fn end_drag(&mut self) {
+        if self.drag {
+            self.drag = false;
+            ReleaseCapture();
+            self.eng.cfg.save();
+            self.invalidate();
+        }
+    }
+
     unsafe fn click(&mut self, h: Hit) {
         match h {
             Hit::Tab(i) => {
@@ -698,6 +741,12 @@ impl App {
             Hit::HideUi => self.toggle_ui(false),
             Hit::FreeCam => self.toggle_fc(false),
             Hit::FcRescan => self.fc.rescan(self.eng.game_ref()),
+            Hit::Fov => {
+                let on = !self.fc.fov.set_on && self.fc.fov.zoom.is_none();
+                self.set_fov(on, self.eng.cfg.fov);
+            }
+            // 在鼠标按下和拖动时处理
+            Hit::FovBar => {}
             Hit::Part(i) => {
                 let on = self.eng.cfg.hide_parts & (1 << i) == 0;
                 if on {
@@ -754,7 +803,24 @@ impl App {
                 Some(0)
             }
             WM_ERASEBKGND => Some(1),
+            WM_LBUTTONDOWN => {
+                let (x, y) = xy(lp);
+                if self.hit_at(x, y) == Some(Hit::FovBar) {
+                    self.drag = true;
+                    SetCapture(self.hwnd);
+                    self.drag_fov(x);
+                }
+                Some(0)
+            }
+            WM_CAPTURECHANGED => {
+                self.end_drag();
+                Some(0)
+            }
             WM_MOUSEMOVE => {
+                if self.drag {
+                    self.drag_fov(xy(lp).0);
+                    return Some(0);
+                }
                 if !self.tracking {
                     let mut t = TRACKMOUSEEVENT {
                         cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -790,6 +856,10 @@ impl App {
             }
             WM_LBUTTONUP => {
                 let (x, y) = xy(lp);
+                if self.drag {
+                    self.end_drag();
+                    return Some(0);
+                }
                 if let Some(h) = self.hit_at(x, y) {
                     self.click(h);
                 }
@@ -1079,7 +1149,7 @@ impl App {
             ("引擎文件", file.to_string(), &f.val),
             ("游戏进程", procs, &f.val),
         ];
-        info_card(g, &t, f, pad, by + bh + px(12.0), cw, s, &rows);
+        info_card(g, &t, f, pad, by + bh + px(12.0), cw, s, 36.0, &rows);
     }
 
     fn draw_photo(&self, g: &Gfx, hits: &mut Vec<(Hit, [f32; 4])>, pad: f32, cw: f32, top: f32) {
@@ -1170,14 +1240,42 @@ impl App {
         toggle_switch(g, &t, pad + cw - px(56.0), ay + (ah - px(20.0)) / 2.0, c.on, s);
         hits.push((Hit::FreeCam, [pad, ay, cw, ah]));
 
-        let rows: [(&str, String, &Font); 4] = [
+        // 视野
+        let (by, bh) = (ay + ah + px(12.0), px(80.0));
+        let v = &c.fov;
+        card(g, &t, pad, by, cw, bh, if hover == Some(Hit::Fov) { t.card_hover } else { t.card }, px(8.0));
+        g.text("视野（FOV）", &f.body, t.text, pad + px(16.0), by + px(10.0), px(140.0), px(24.0), Align::Near);
+        let (txt, tc) = self.fov_text();
+        g.text(&txt, &f.small, tc, pad, by + px(10.0), cw - px(68.0), px(24.0), Align::Far);
+        toggle_switch(g, &t, pad + cw - px(56.0), by + px(12.0), v.want().is_some(), s);
+        let bar = [pad, by + px(38.0), cw, px(40.0)];
+        let on = v.want().is_some();
+        let val = v.want().unwrap_or(v.set_val as f32);
+        slider(g, &t, fov_track(bar, s), bar[1] + px(16.0), (val - fov::MIN) / (fov::MAX - fov::MIN), on, hover == Some(Hit::FovBar) || self.drag, s);
+        hits.push((Hit::FovBar, bar));
+        hits.push((Hit::Fov, [pad, by, cw, px(38.0)]));
+
+        let rows: [(&str, String, &Font); 5] = [
             ("转动", "鼠标".to_string(), &f.val),
             ("移动", "方向键".to_string(), &f.val),
             ("升降", "PageUp / PageDown".to_string(), &f.val),
             ("加速", "按住 Shift".to_string(), &f.val),
+            ("变焦", "Home / End".to_string(), &f.val),
         ];
-        let iy = ay + ah + px(12.0);
-        info_card(g, &t, f, pad, iy, cw, s, &rows);
+        let iy = by + bh + px(12.0);
+        info_card(g, &t, f, pad, iy, cw, s, 32.0, &rows);
+    }
+
+    /// 状态文字和颜色
+    fn fov_text(&self) -> (String, u32) {
+        let (v, t) = (&self.fc.fov, &self.theme);
+        match v.want() {
+            None => ("游戏默认".to_string(), t.sub),
+            Some(_) if v.unsupported => ("当前镜头不支持".to_string(), t.amber),
+            Some(_) if v.failed => ("未生效".to_string(), t.amber),
+            Some(x) if v.zoom.is_some() => (format!("变焦 {:.0}°", x), t.green),
+            Some(x) => (format!("{:.0}°", x), t.green),
+        }
     }
 }
 
@@ -1200,6 +1298,10 @@ unsafe extern "system" fn kb_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
             K_UP
         } else if vk == VK_NEXT as u32 {
             K_DOWN
+        } else if vk == VK_HOME as u32 {
+            K_NEAR
+        } else if vk == VK_END as u32 {
+            K_FAR
         } else {
             0
         };
@@ -1230,10 +1332,33 @@ fn toggle_switch(g: &Gfx, t: &Theme, x: f32, y: f32, on: bool, s: f32) {
     }
 }
 
+/// 滑块轨道的 (左端, 长度)
+fn fov_track(bar: [f32; 4], s: f32) -> (f32, f32) {
+    (bar[0] + 25.0 * s, bar[2] - 50.0 * s)
+}
+
+/// 滑块位置换算为整数角度
+fn fov_at(p: f32) -> i32 {
+    (fov::MIN + p.clamp(0.0, 1.0) * (fov::MAX - fov::MIN)).round() as i32
+}
+
+/// cy 为中线，p 取 0..1
+#[allow(clippy::too_many_arguments)]
+fn slider(g: &Gfx, t: &Theme, (x, w): (f32, f32), cy: f32, p: f32, on: bool, hot: bool, s: f32) {
+    let (c, h, r) = (if on { t.accent } else { t.sub }, 4.0 * s, 9.0 * s);
+    let k = x + w * p.clamp(0.0, 1.0);
+    g.fill_round(t.seg_bg, x - r, cy - h / 2.0, w + 2.0 * r, h, h / 2.0);
+    g.fill_round(c, x - r, cy - h / 2.0, k - x + r, h, h / 2.0);
+    g.fill_ellipse(t.btn, k - r, cy - r, 2.0 * r, 2.0 * r);
+    g.stroke_round(t.btn_border, 1.0, k - r, cy - r, 2.0 * r, 2.0 * r, r);
+    let d = if hot { 6.0 } else { 5.0 } * s;
+    g.fill_ellipse(c, k - d, cy - d, 2.0 * d, 2.0 * d);
+}
+
 /// 左侧名称，右侧值
 #[allow(clippy::too_many_arguments)]
-fn info_card(g: &Gfx, t: &Theme, f: &Fonts, x: f32, y: f32, w: f32, s: f32, rows: &[(&str, String, &Font)]) {
-    let rh = 36.0 * s;
+fn info_card(g: &Gfx, t: &Theme, f: &Fonts, x: f32, y: f32, w: f32, s: f32, row_h: f32, rows: &[(&str, String, &Font)]) {
+    let rh = row_h * s;
     card(g, t, x, y, w, rh * rows.len() as f32, t.card, 8.0 * s);
     for (i, (label, val, font)) in rows.iter().enumerate() {
         let ry = y + rh * i as f32;
@@ -1362,7 +1487,10 @@ pub fn snapshot(args: &[String]) {
         a.load_icons();
         if kind.starts_with("cam") {
             a.tab = 2;
-            a.fc = FreeCam::demo(FSt::Ready, kind == "cam-on");
+            a.fc = FreeCam::demo(FSt::Ready, kind != "cam");
+            if kind == "cam-zoom" {
+                a.fc.fov.zoom = Some(22.6);
+            }
         }
         if kind.starts_with("photo") {
             a.tab = 1;
@@ -1430,5 +1558,20 @@ pub fn snapshot(args: &[String]) {
         if let Some(secs) = std::env::var("PPF_HOLD").ok().and_then(|v| v.parse::<u64>().ok()) {
             std::thread::sleep(std::time::Duration::from_secs(secs));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slider_covers_the_whole_range() {
+        assert_eq!(fov_at(-1.0), fov::MIN as i32);
+        assert_eq!(fov_at(2.0), fov::MAX as i32);
+        // 每个整数角度都可达
+        let w = 290.0;
+        let hit: std::collections::HashSet<i32> = (0..=290).map(|x| fov_at(x as f32 / w)).collect();
+        assert!((fov::MIN as i32..=fov::MAX as i32).all(|d| hit.contains(&d)));
     }
 }

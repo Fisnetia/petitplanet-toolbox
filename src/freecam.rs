@@ -7,6 +7,7 @@
 // 同时清零阻尼和注视偏移，避免移动时画面倾斜。第一人称拍照镜头无需处理。
 //
 // 修改前逐项校验，不符则退回环绕模式，关闭时写回原值。
+use crate::fov::Fov;
 use crate::mem;
 use crate::scene::{self, CamRig, Pair, Vcam};
 use crate::uicam::{Ev, GameRef};
@@ -25,6 +26,8 @@ pub const K_LEFT: u32 = 4;
 pub const K_RIGHT: u32 = 8;
 pub const K_UP: u32 = 16;
 pub const K_DOWN: u32 = 32;
+pub const K_NEAR: u32 = 64;
+pub const K_FAR: u32 = 128;
 
 /// Follow、LookAt 及其缓存的偏移
 const SLOTS: [u64; 5] = [0x70, 0x88, 0xA8, 0xB0, 0x200];
@@ -121,6 +124,8 @@ pub struct FreeCam {
     /// 已记录过不支持的镜头
     unsupported: String,
     pub reswaps: u32,
+    /// 与自由视角共用镜头结构，可单独开启
+    pub fov: Fov,
 }
 
 fn rd(h: HANDLE, a: u64) -> Option<u64> {
@@ -286,6 +291,7 @@ impl FreeCam {
             need_search: false,
             unsupported: String::new(),
             reswaps: 0,
+            fov: Fov::new(false, 45),
         }
     }
 
@@ -294,11 +300,14 @@ impl FreeCam {
         f.st = st;
         f.on = on;
         f.live = if on { Some("FreeLook".to_string()) } else { None };
+        f.fov = Fov::new(on, 45);
         f
     }
 
     fn reset(&mut self, pid: u32) {
+        let (on, val) = (self.fov.set_on, self.fov.set_val);
         *self = FreeCam::new();
+        self.fov = Fov::new(on, val);
         self.pid = pid;
         self.st = if pid == 0 { FSt::NoGame } else { FSt::Idle };
         KEYS.store(0, Ordering::Relaxed);
@@ -653,6 +662,37 @@ impl FreeCam {
                 self.lost_since = None;
             }
         }
+        if !self.on {
+            self.fov.zoom = None;
+        }
+        self.sync_fov(&g, &mut ev);
+        // 仅开启视野时，当前镜头未知则重新查找
+        if !self.on && self.fov.want().is_some() && self.rx.is_none() && self.rig_at.elapsed() > Duration::from_secs(10) {
+            if let Some(r) = &self.rig {
+                if !r.vcams.iter().any(|v| is_on(g.h, v.native)) && !r.all.iter().any(|(_, n)| is_on(g.h, *n)) {
+                    self.search(&g);
+                }
+            }
+        }
+        ev
+    }
+
+    fn sync_fov(&mut self, g: &GameRef, ev: &mut Vec<Ev>) {
+        if let Some(rig) = &self.rig {
+            self.fov.sync(g, rig, ev);
+        }
+    }
+
+    pub fn set_fov(&mut self, on: bool, val: i32, g: Option<GameRef>) -> Vec<Ev> {
+        let mut ev = Vec::new();
+        self.fov.set_on = on;
+        self.fov.set_val = val;
+        self.fov.zoom = None;
+        if let Some(g) = g {
+            if g.pid == self.pid {
+                self.sync_fov(&g, &mut ev);
+            }
+        }
         ev
     }
 
@@ -687,7 +727,13 @@ impl FreeCam {
             }
         }
         let k = KEYS.load(Ordering::Relaxed);
-        if k == 0 || !game_in_front {
+        if !game_in_front {
+            return;
+        }
+        if (k & K_NEAR != 0) != (k & K_FAR != 0) {
+            self.fov.zoom_by(g.h, rig, if k & K_FAR != 0 { 1.0 } else { -1.0 }, dt);
+        }
+        if k & !(K_NEAR | K_FAR) == 0 {
             return;
         }
         let d = match camera_pose(g.h, rig.cam_go) {
@@ -741,6 +787,8 @@ impl FreeCam {
             self.unsupported.clear();
             let note = self.fights_note();
             ev.push(Ev::Log(format!("关闭自由视角，镜头还给游戏{}。", note)));
+            self.fov.zoom = None;
+            self.sync_fov(&g, &mut ev);
             return ev;
         }
         match self.st {
@@ -768,6 +816,7 @@ impl FreeCam {
                     self.release(g.h);
                     self.on = false;
                 }
+                self.fov.release(g.h);
                 self.no_inplace = false;
                 self.bad.clear();
                 self.unsupported.clear();
@@ -787,6 +836,9 @@ impl FreeCam {
                 self.on = false;
                 let note = self.fights_note();
                 ev.push(Ev::Log(format!("退出：镜头还给游戏{}。", note)));
+            }
+            if g.pid == self.pid && self.fov.release(g.h) {
+                ev.push(Ev::Log("退出：视野还给游戏。".to_string()));
             }
         }
         ev
