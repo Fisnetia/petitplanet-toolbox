@@ -275,40 +275,6 @@ fn ui_nodes(h: HANDLE, base: u64, size: u64, known: bool) -> Option<(u64, Option
     Some((go_vt, cam_vt, nodes))
 }
 
-/// 从根到该对象的路径
-fn path_of(nodes: &HashMap<u64, Node>, g: u64) -> String {
-    let mut parts = Vec::new();
-    let mut cur = g;
-    for _ in 0..48 {
-        match nodes.get(&cur) {
-            Some(n) => {
-                parts.push(n.name.as_str());
-                cur = n.parent_go;
-            }
-            None => break,
-        }
-    }
-    parts.reverse();
-    parts.join("/")
-}
-
-/// 调试：所有 UI 对象的路径和显示状态
-pub fn ui_paths(pid: u32, base: u64, size: u64, known: bool) -> Option<Vec<String>> {
-    unsafe {
-        let h = OpenProcess(0x0010 | 0x0400, 0, pid);
-        if h.is_null() {
-            return None;
-        }
-        let r = ui_nodes(h, base, size, known).map(|(_, _, nodes)| {
-            let mut v: Vec<String> = nodes.iter().map(|(&g, n)| format!("{}  [{}]", path_of(&nodes, g), n.cached)).collect();
-            v.sort();
-            v
-        });
-        CloseHandle(h);
-        r
-    }
-}
-
 fn snapshot_inner(h: HANDLE, base: u64, size: u64, known: bool) -> Option<Snapshot> {
     let (go_vt, cam_vt, nodes) = ui_nodes(h, base, size, known)?;
     let mut ui_camera = None;
@@ -384,55 +350,23 @@ fn snapshot_inner(h: HANDLE, base: u64, size: u64, known: bool) -> Option<Snapsh
     Some(Snapshot { go_vt, ui_camera, parts, canvas, secs: 0.0 })
 }
 
-// 调试：场景快照，用于对比模式切换前后的变化
-
-pub struct GoState {
-    pub path: String,
-    pub layer: i32,
-    pub me: u8,
-    pub cached: u8,
-}
-
-pub struct State {
-    pub cams: Vec<String>,
-    pub gos: HashMap<u64, GoState>,
-}
-
-pub fn state(pid: u32, base: u64, size: u64) -> Option<State> {
-    unsafe {
-        let h = OpenProcess(0x0010 | 0x0400, 0, pid);
-        if h.is_null() {
-            return None;
-        }
-        let r = state_inner(h, base, size);
-        CloseHandle(h);
-        r
-    }
-}
-
-fn state_inner(h: HANDLE, base: u64, size: u64) -> Option<State> {
+/// 所有 GameObject 的完整路径，仅适用于已知版本
+fn object_paths(h: HANDLE, base: u64, size: u64) -> Option<HashMap<u64, String>> {
     let (data, rdata) = sections(h, base)?;
     let objs = runtime_objects(h, base, size, rdata, data)?;
-    let (go_vt, cam_vt) = (base + GO_VT_RVA, base + uicam::CAMERA_VT_RVA);
-    let mut cams_at = Vec::new();
-    let mut raw: HashMap<u64, (u64, i32, u8, u8, String)> = HashMap::new(); // go -> (tr, layer, self, cached, name)
+    let go_vt = base + GO_VT_RVA;
+    let mut raw: HashMap<u64, (u64, String)> = HashMap::new(); // go -> (transform, name)
     let mut tr_go: HashMap<u64, u64> = HashMap::new();
     let mut gb = [0u8; 0x58];
     for &o in &objs {
-        let vt = read_u64(h, o).unwrap_or(0);
-        if vt == cam_vt {
-            cams_at.push(o);
-            continue;
-        }
-        if vt != go_vt || !mem::read_bytes(h, o, &mut gb) {
+        if read_u64(h, o) != Some(go_vt) || !mem::read_bytes(h, o, &mut gb) {
             continue;
         }
         let c = OFF_COMPS as usize;
         let arr = u64::from_le_bytes(gb[c..c + 8].try_into().unwrap());
         let tr = read_u64(h, arr + 8).unwrap_or(0);
-        let layer = i32::from_le_bytes(gb[OFF_LAYER..OFF_LAYER + 4].try_into().unwrap());
         let name = read_str(h, u64::from_le_bytes(gb[OFF_NAME..OFF_NAME + 8].try_into().unwrap())).unwrap_or_default();
-        raw.insert(o, (tr, layer, gb[OFF_CACHED - 1], gb[OFF_CACHED], name));
+        raw.insert(o, (tr, name));
         if heap_ptr(tr) {
             tr_go.insert(tr, o);
         }
@@ -445,70 +379,25 @@ fn state_inner(h: HANDLE, base: u64, size: u64) -> Option<State> {
             }
         }
     }
-    let mut gos = HashMap::new();
+    let mut paths = HashMap::new();
     for (&g, v) in &raw {
-        let mut names = vec![v.4.as_str()];
+        let mut names = vec![v.1.as_str()];
         let mut cur = g;
         for _ in 0..48 {
             match parent.get(&cur) {
                 Some(&p) => {
-                    names.push(raw[&p].4.as_str());
+                    names.push(raw[&p].1.as_str());
                     cur = p;
                 }
                 None => break,
             }
         }
         names.reverse();
-        gos.insert(g, GoState { path: names.join("/"), layer: v.1, me: v.2, cached: v.3 });
+        paths.insert(g, names.join("/"));
     }
-    let mut cams = Vec::new();
-    for c in cams_at {
-        let mut b = vec![0u8; 0x540];
-        if !mem::read_bytes(h, c, &mut b) {
-            continue;
-        }
-        let f = |o: usize| f32::from_le_bytes(b[o..o + 4].try_into().unwrap());
-        let go = u64::from_le_bytes(b[0x28..0x30].try_into().unwrap());
-        let name = raw.get(&go).map(|x| x.4.clone()).unwrap_or_else(|| "?".into());
-        cams.push(format!(
-            "camera '{}' 0x{:X}: enabled {} mask 0x{:08X} depth {} fov {} near {} far {} ortho {} rect {},{},{},{}",
-            name, c, b[0x30], u32::from_le_bytes(b[0x444..0x448].try_into().unwrap()), f(0x44C), f(0x188), f(0x46C), f(0x470), b[0x52B],
-            f(0x434), f(0x438), f(0x43C), f(0x440)
-        ));
-    }
-    cams.sort();
-    Some(State { cams, gos })
-}
-pub fn go_name(h: HANDLE, go: u64) -> Option<String> {
-    read_str(h, read_u64(h, go + OFF_NAME as u64)?)
+    Some(paths)
 }
 
-/// 调试：主摄像机的 (Camera, GameObject)
-pub fn main_camera(pid: u32, base: u64, size: u64) -> Option<(u64, u64)> {
-    unsafe {
-        let h = OpenProcess(0x0010 | 0x0400, 0, pid);
-        if h.is_null() {
-            return None;
-        }
-        let r = (|| {
-            let (data, rdata) = sections(h, base)?;
-            let objs = runtime_objects(h, base, size, rdata, data)?;
-            let cam_vt = base + uicam::CAMERA_VT_RVA;
-            for o in objs {
-                if read_u64(h, o) != Some(cam_vt) {
-                    continue;
-                }
-                let go = read_u64(h, o + OFF_COMP_GO)?;
-                if go_name(h, go).map(|n| n.starts_with("MainCamera")).unwrap_or(false) {
-                    return Some((o, go));
-                }
-            }
-            None
-        })();
-        CloseHandle(h);
-        r
-    }
-}
 /// 第一个是 Transform
 pub fn go_components(h: HANDLE, go: u64) -> Vec<u64> {
     let mut v = Vec::new();
@@ -527,11 +416,6 @@ pub fn go_components(h: HANDLE, go: u64) -> Vec<u64> {
         }
     }
     v
-}
-
-/// 读取 C 字符串
-pub fn cstr(h: HANDLE, p: u64) -> Option<String> {
-    read_str(h, p)
 }
 
 /// Cinemachine 虚拟摄像机
@@ -709,14 +593,14 @@ pub fn go_of_managed_transform(h: HANDLE, m: u64) -> Option<u64> {
 
 /// 查找主摄像机、可接管的虚拟摄像机和可借用的点，失败返回原因
 pub fn camera_rig(pid: u32, base: u64, size: u64) -> Result<CamRig, String> {
-    let st = state(pid, base, size).ok_or("读不到对象表")?;
     unsafe {
         let h = OpenProcess(0x0010 | 0x0400, 0, pid);
         if h.is_null() {
             return Err("打不开游戏进程".to_string());
         }
         let r = (|| {
-            let by_path: HashMap<&str, u64> = st.gos.iter().map(|(&a, g)| (g.path.as_str(), a)).collect();
+            let paths = object_paths(h, base, size).ok_or("读不到对象表")?;
+            let by_path: HashMap<&str, u64> = paths.iter().map(|(&a, p)| (p.as_str(), a)).collect();
             let find = |p: &str| by_path.get(p).copied();
             let mut keys: Vec<&str> = by_path.keys().filter_map(|p| p.strip_prefix("CameraRoot/")).filter(|p| !p.contains('/')).map(|p| p.strip_suffix("Root").unwrap_or(p)).collect();
             keys.sort_by_key(|k| (pair_rank(k), *k));
@@ -725,8 +609,8 @@ pub fn camera_rig(pid: u32, base: u64, size: u64) -> Result<CamRig, String> {
             let mut vcams = Vec::new();
             for key in keys.iter().copied().filter(|k| supported(k)) {
                 let prefix = format!("CameraRoot/{}Root/", key);
-                let (go, path) = match st.gos.iter().find(|(_, g)| g.path.starts_with(&prefix) && g.path.matches('/').count() == 2 && g.path.rsplit('/').next().unwrap_or("").starts_with("Cam")) {
-                    Some((&a, g)) => (a, g.path.clone()),
+                let (go, path) = match paths.iter().find(|(_, p)| p.starts_with(&prefix) && p.matches('/').count() == 2 && p.rsplit('/').next().unwrap_or("").starts_with("Cam")) {
+                    Some((&a, p)) => (a, p.clone()),
                     None => continue,
                 };
                 let native = match go_components(h, go).get(1) {
