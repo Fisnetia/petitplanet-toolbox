@@ -1339,7 +1339,7 @@ impl App {
 
         let rows: [(&str, String, &Font); 2] = [
             ("当前模式", if matches!(c.st, P::NoGame | P::Unsupported) { "—".to_string() } else { padmode::mode_name(c.mode).to_string() }, &f.val),
-            ("说明", "实验功能，使用游戏未开放的手柄界面".to_string(), &f.val),
+            ("说明", "实验功能，游戏的手柄界面尚未做完".to_string(), &f.val),
         ];
         info_card(g, &t, f, pad, ay + ah + px(12.0), cw, s, 36.0, &rows);
     }
