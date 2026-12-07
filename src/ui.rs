@@ -1329,7 +1329,7 @@ impl App {
         let (sub, sc) = match c.st {
             P::On => ("已开启 · 快捷键 F8", t.green),
             P::Arming => ("在游戏中按手柄任意键", t.blue),
-            P::Returning => ("正在切回键鼠", t.blue),
+            P::Returning => ("回到游戏移动鼠标，切回键鼠", t.blue),
             P::Unsupported => ("不可用，原因见日志", t.amber),
             P::Off | P::NoGame => ("快捷键 F8", t.sub),
         };

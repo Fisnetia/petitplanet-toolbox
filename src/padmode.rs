@@ -7,7 +7,7 @@
 //   切换到任意有输入的模式
 //
 // 键鼠模式始终有输入，仅开启 autoChangeLayout 无法切换。将 touch 字段临时指向目标模式并开启
-// autoChangeLayout，切换完成后还原。
+// autoChangeLayout，切换完成后还原。游戏需收到目标设备的输入才会切换。
 use crate::mem;
 use crate::uicam::{Ev, GameRef};
 use std::time::{Duration, Instant};
@@ -373,8 +373,9 @@ impl PadMode {
                     std::thread::sleep(Duration::from_millis(15));
                 }
                 if self.st == St::Returning {
-                    // 游戏可能正在加载，保留修改，恢复后自动切回
-                    ev.push(Ev::Log("退出：游戏没有响应，恢复后会自动切回键鼠。".to_string()));
+                    // 游戏在后台时收不到输入，保留修改，收到键鼠输入后切回
+                    // 下次启动时还原（见 find）
+                    ev.push(Ev::Log("退出：还没切回键鼠，回到游戏移动鼠标后会自动切换。".to_string()));
                 }
             }
             _ => {}
@@ -546,6 +547,31 @@ mod tests {
         assert!(g.clean());
         (0..50).for_each(|_| g.frame());
         assert_eq!(g.mode, KBM);
+    }
+
+    #[test]
+    fn returning_in_the_background_waits_for_the_mouse() {
+        // 游戏在后台，无键鼠输入
+        let mut g = Game::new();
+        g.mode = PAD;
+        g.kbm = false;
+        let mut st = St::Returning;
+        for _ in 0..50 {
+            st = g.tool(st, false);
+            g.frame();
+        }
+        assert_eq!((st, g.mode), (St::Returning, PAD));
+        // 工具已退出，修改仍保留
+        g.kbm = true;
+        g.frame();
+        assert_eq!(g.mode, KBM);
+        g.pad = true;
+        (0..20).for_each(|_| g.frame());
+        assert_eq!(g.mode, KBM);
+        // 工具未退出时还原
+        st = g.tool(st, false);
+        assert_eq!(st, St::Off);
+        assert!(g.clean());
     }
 
     #[test]
